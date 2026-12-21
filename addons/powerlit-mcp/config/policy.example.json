@@ -1,0 +1,117 @@
+{
+  "clients": {
+    "desktop": {
+      "redirect_uri": "http://127.0.0.1:9101/callback",
+      "secret_env": "POWERLIT_OAUTH_DESKTOP"
+    },
+    "notebook": {
+      "redirect_uri": "http://127.0.0.1:9102/callback",
+      "secret_env": "POWERLIT_OAUTH_NOTEBOOK"
+    },
+    "student": {
+      "redirect_uri": "http://127.0.0.1:9103/callback",
+      "secret_env": "POWERLIT_OAUTH_STUDENT"
+    }
+  },
+  "projects": {
+    "grid": {
+      "papers": {
+        "10.0000/unit.grid": [
+          "original",
+          "analysis",
+          "writing"
+        ],
+        "10.0000/unit.shared": [
+          "original"
+        ]
+      },
+      "members": {
+        "owner": {
+          "kinds": [
+            "original",
+            "analysis",
+            "writing"
+          ]
+        },
+        "alice": {
+          "kinds": [
+            "original"
+          ]
+        }
+      }
+    },
+    "heat": {
+      "papers": {
+        "10.0000/unit.heat": [
+          "original",
+          "analysis"
+        ],
+        "10.0000/unit.shared": [
+          "writing"
+        ]
+      },
+      "members": {
+        "owner": {
+          "kinds": [
+            "original",
+            "analysis"
+          ]
+        },
+        "bob": {
+          "kinds": [
+            "original",
+            "writing"
+          ]
+        }
+      }
+    }
+  },
+  "connections": {
+    "owner-desktop": {
+      "subject": "owner",
+      "project": "grid",
+      "client": "desktop",
+      "kinds": [
+        "original",
+        "analysis",
+        "writing"
+      ]
+    },
+    "owner-notebook": {
+      "subject": "owner",
+      "project": "grid",
+      "client": "notebook",
+      "kinds": [
+        "original",
+        "analysis"
+      ]
+    },
+    "owner-heat": {
+      "subject": "owner",
+      "project": "heat",
+      "client": "desktop",
+      "kinds": [
+        "original",
+        "analysis"
+      ]
+    },
+    "alice-grid": {
+      "subject": "alice",
+      "project": "grid",
+      "client": "student",
+      "kinds": [
+        "original",
+        "analysis"
+      ]
+    },
+    "bob-heat": {
+      "subject": "bob",
+      "project": "heat",
+      "client": "student",
+      "kinds": [
+        "original",
+        "writing"
+      ]
+    }
+  }
+}

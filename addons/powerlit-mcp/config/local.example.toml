@@ -1,0 +1,5 @@
+# Copy this file outside the repository and adjust the absolute paths.
+library = 'C:\Example\literature'
+state = 'C:\Example\mcp\index'
+# Optional curated examples. One UTF-8 JSON object per line, see README.
+# examples = 'C:\Example\mcp\writing.jsonl'

@@ -1,5 +1,7 @@
 # PowerLit
 
+可选附加功能 [PowerLit MCP](addons/powerlit-mcp/README.md) 支持在本机通过命令行或 MCP 客户端检索解析原文、核对出处、查看 AI 分析与选编写作范例。附加包独立安装，使用独立索引。原有 PowerLit 的安装和运行方式保持不变。
+
 > 面向电力系统研究的本地优先文献库工具，用来把论文检索、元数据归档、PDF 入库、全文解析、AI 笔记和分析结果放进一套可维护的研究工作流。
 
 `PowerLit` 面向个人或小团队的电力系统文献管理场景，采用 `可信元数据 + 本地索引 + AI 深度整理` 的产品路线。`Crossref`、`OpenAlex`、`IEEE Xplore`、`Elsevier` 等来源提供可追溯题录，SQLite 维护本地研究资产，AI 将全文转化为 Obsidian 笔记、结构化分析和后续报告素材。

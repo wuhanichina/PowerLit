@@ -1,0 +1,5 @@
+# Local M04 example only. First run tests/verify_sync.py with a new --root.
+# The exercise writes a working config in <root>/publisher/sync.toml.
+library = 'C:\Example\sync\publisher\literature'
+outbox = 'C:\Example\sync\publisher\outbox'
+state = 'C:\Example\sync\replica'

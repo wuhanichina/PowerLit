@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "powerlit-mcp"
+version = "0.8.0"
+description = "Optional local read-only literature retrieval for PowerLit"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "mcp==1.30.0",
+    "pydantic>=2.11,<3",
+    "starlette>=0.49,<2",
+    "uvicorn>=0.35,<1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.4,<10", "httpx>=0.28,<1", "ruff>=0.12,<1"]
+
+[project.scripts]
+powerlit-mcp = "powerlit_mcp.cli:main"
+powerlit-review = "powerlit_mcp.review_admin:main"
+powerlit-verify = "powerlit_mcp.review_verify:main"
+powerlit-plan = "powerlit_mcp.review_plan:main"
+powerlit-team = "powerlit_mcp.team:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["check_*.py"]
+addopts = "--strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint.per-file-ignores]
+# A malformed external JSON record is reported to the importer as a ValueError.
+"src/powerlit_mcp/source.py" = ["TRY004"]

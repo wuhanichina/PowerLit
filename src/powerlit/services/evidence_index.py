@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -64,7 +65,7 @@ class EvidenceIndexService:
             self.db_path.unlink()
 
         requested_venues = normalize_list(venue_folders)
-        with sqlite3.connect(self.db_path) as conn:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
             initialize_schema(conn)
             paper_paths = load_paper_paths(self.settings)
             documents = 0
@@ -130,8 +131,7 @@ class EvidenceIndexService:
                 "query": normalized_query,
                 "candidate_source": "none",
                 "message": (
-                    "PowerLit evidence index is unavailable. "
-                    "Run build-evidence-index first."
+                    "PowerLit evidence index is unavailable. Run build-evidence-index first."
                 ),
                 "elapsed_ms": elapsed_ms(started),
                 "count": 0,
@@ -150,13 +150,14 @@ class EvidenceIndexService:
             doi=doi,
             section=section,
         )
-        with sqlite3.connect(self.db_path) as conn:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
-            rows = [dict(row) for row in conn.execute(sql, params).fetchall()]
+            rows = [dict(row) for row in conn.execute(sql, params)]
 
-        results = [build_search_result(row, terms) for row in rows]
-        results.sort(key=lambda item: item["score"], reverse=True)
-        results = results[: max(top, 1)]
+        # Keep the full candidate pool and the original stable score ordering.
+        # Only the final page needs a snippet and body term highlighting.
+        rows.sort(key=lambda row: search_score(row, terms), reverse=True)
+        results = [build_search_result(row, terms) for row in rows[: max(top, 1)]]
         return {
             "available": True,
             "query": normalized_query,
@@ -173,7 +174,7 @@ class EvidenceIndexService:
                 "db_path": str(self.db_path),
                 "message": "PowerLit evidence index is unavailable.",
             }
-        with sqlite3.connect(self.db_path) as conn:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn:
             documents = count_rows(conn, "documents")
             chunks = count_rows(conn, "chunks")
             manifest = load_manifest(conn)
@@ -256,9 +257,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doi ON chunks(doi)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_venue ON chunks(venue_folder)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_year ON chunks(year)")
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_chunks_doi_hash ON chunks(doi, text_hash)"
-    )
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_chunks_doi_hash ON chunks(doi, text_hash)")
 
 
 def iter_candidate_json_files(
@@ -598,8 +597,33 @@ def build_search_sql(
 
     candidate_limit = max(top * 20, 100)
     params.append(candidate_limit)
+    # Without filters, rank directly in FTS. With filters, apply them before
+    # LIMIT. In both cases avoid sorting potentially thousands of long texts.
+    restrict = "JOIN chunks c ON c.rowid = chunks_fts.rowid" if len(filters) > 1 else ""
+    if (
+        restrict
+        and not doi
+        and not section
+        and not (venue_folders and (year_from is not None or year_to is not None))
+    ):
+        # Year-only or venue-only filters can use a covering index. Unary +
+        # keeps FTS as a single scan instead of re-running MATCH for each id.
+        restriction = " AND ".join(filters[1:])
+        filters = [
+            filters[0],
+            f"+chunks_fts.rowid IN (SELECT c.rowid FROM chunks c WHERE {restriction})",
+        ]
+        restrict = ""
     return (
         f"""
+        WITH candidates AS MATERIALIZED (
+            SELECT chunks_fts.rowid AS rid, bm25(chunks_fts) AS bm25_score
+            FROM chunks_fts
+            {restrict}
+            WHERE {" AND ".join(filters)}
+            ORDER BY bm25_score, rid
+            LIMIT ?
+        )
         SELECT
             c.chunk_id,
             c.doi,
@@ -615,16 +639,21 @@ def build_search_sql(
             c.parsed_json_path,
             c.local_pdf_path,
             d.analysis_json_path,
-            bm25(chunks_fts) AS bm25_score
-        FROM chunks_fts
-        JOIN chunks c ON c.rowid = chunks_fts.rowid
+            candidates.bm25_score
+        FROM candidates
+        JOIN chunks c ON c.rowid = candidates.rid
         JOIN documents d ON d.document_id = c.document_id
-        WHERE {" AND ".join(filters)}
-        ORDER BY bm25_score
-        LIMIT ?
+        ORDER BY candidates.bm25_score, candidates.rid
         """,
         params,
     )
+
+
+def search_score(row: dict[str, Any], terms: list[str]) -> float:
+    score = -float(row.get("bm25_score") or 0.0)
+    score += 0.25 * len(match_terms(str(row.get("title") or ""), terms))
+    score += 0.15 * len(match_terms(str(row.get("section") or ""), terms))
+    return round(score, 6)
 
 
 def build_search_result(row: dict[str, Any], terms: list[str]) -> dict[str, Any]:
@@ -632,11 +661,8 @@ def build_search_result(row: dict[str, Any], terms: list[str]) -> dict[str, Any]
     title = str(row.get("title") or "")
     section = str(row.get("section") or "")
     matched_terms = match_terms(" ".join([title, section, text]), terms)
-    score = -float(row.get("bm25_score") or 0.0)
-    score += 0.25 * len(match_terms(title, terms))
-    score += 0.15 * len(match_terms(section, terms))
     return {
-        "score": round(score, 6),
+        "score": search_score(row, terms),
         "chunk_id": row.get("chunk_id") or "",
         "doi": row.get("doi") or "",
         "title": title,

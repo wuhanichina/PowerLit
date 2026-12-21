@@ -111,6 +111,8 @@ def test_rebuild_same_doi_does_not_duplicate_chunks(tmp_path: Path) -> None:
     assert first_status["documents"] == second_status["documents"] == 1
     assert first_status["chunks"] == second_status["chunks"]
     assert service.search("Z-Bus")["count"] >= 1
+    # Replacing a file on Windows requires all previous handles to be closed.
+    assert service.build(force=True).documents == 1
 
 
 def test_search_without_index_returns_unavailable_payload(tmp_path: Path) -> None:
@@ -125,6 +127,46 @@ def test_search_without_index_returns_unavailable_payload(tmp_path: Path) -> Non
     assert payload["results"] == []
     assert "build-evidence-index" in payload["message"]
     assert status["available"] is False
+
+
+def test_filters_precede_candidate_limit_and_snippets_follow_ranking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from powerlit.services import evidence_index
+
+    settings = make_test_settings(tmp_path)
+    for folder, year, n in (("early", 2015, 115), ("late", 2025, 3)):
+        for i in range(n):
+            write_parsed_json(
+                settings.json_root / folder / f"paper{i:03}.json",
+                {
+                    "doi": f"10.0000/{folder}{i}",
+                    "title": "Voltage" if i != 2 or folder == "early" else "Voltage deviation",
+                    "year": year,
+                    "content": "## Models\n\nvoltage deviation in the network",
+                },
+            )
+    service = EvidenceIndexService(settings)
+    service.build(force=True)
+    original = evidence_index.get_snippet
+    rendered = []
+
+    def snippet(text, terms):
+        rendered.append(text)
+        return original(text, terms)
+
+    monkeypatch.setattr(evidence_index, "get_snippet", snippet)
+    for filters in (
+        {"year_from": 2020},
+        {"venue_folders": ["late"]},
+        {"year_from": 2022, "venue_folders": ["late"], "section": "Model"},
+        {"doi": "10.0000/LATE2"},
+    ):
+        result = service.search("voltage deviation", top=1, **filters)
+        assert result["results"][0]["doi"] == "10.0000/late2"
+        assert result["results"][0]["year"] == 2025
+    assert len(rendered) == 4
+    assert service.search("voltage deviation", top=1, year_to=2020)["results"][0]["year"] == 2015
 
 
 def test_evidence_search_performance_smoke_10k_chunks(tmp_path: Path) -> None:

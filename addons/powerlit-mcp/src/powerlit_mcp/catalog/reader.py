@@ -9,15 +9,21 @@ import json
 import re
 import secrets
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 
 from powerlit_mcp.chunker import spans, terms
 from powerlit_mcp.phrases import search
-from powerlit_mcp.source import Material, canonical, digest, normalize_doi
+from powerlit_mcp.source import Material, canonical, digest
 
+from .articles import Articles
+from .collections import collection, metadata
 from .ingest import HEX, unpack
+
+META = "p.pid,p.version,p.title,p.authors,p.venue,p.year,p.doi,p.availability"
 
 KEYS = ("v", "subject", "project", "agent", "task", "operation")
 MAX_PAYLOAD = 1024 * 1024
@@ -106,7 +112,7 @@ def parsed(packed, meta, legacy):
         }
 
 
-def lookup_article(items, query, area, limit, doi, glossary):
+def lookup_article(article, query, area, limit, doi, glossary):
     need(
         area
         in (
@@ -121,12 +127,8 @@ def lookup_article(items, query, area, limit, doi, glossary):
         )
     )
     need(len(query) >= 2 and any(c.isalnum() for c in query))
-    with contextlib.closing(sqlite3.connect(":memory:")) as c:
-        c.execute("CREATE VIRTUAL TABLE f USING fts5(t,content='')")
-        c.executemany(
-            "INSERT INTO f(rowid,t) VALUES(?,?)",
-            [(r["part"], terms(r["text"].replace("\0", " "))) for r in items.values()],
-        )
+    items = article.items
+    with article.index() as c:
         visible = {
             n
             for n, r in items.items()
@@ -161,13 +163,21 @@ def context(q):
         )
     else:
         need(not q["agent"] and not q["task"])
+    if q["operation"] in ("discover", "collection"):
+        need(q["project"])
+    if q["operation"] == "collection":
+        cid = clean(q.get("collection_id"))
+        need(re.fullmatch("s_[0-9a-f]{32}", cid))
+        identity["collection_id"] = cid
     return identity
 
 
-def current_policy(path):
-    raw = json.loads(path.read_bytes())
+def source_snapshot(data):
+    raw = json.loads(data)
     need(isinstance(raw["grants"], dict) and type(raw["withdrawn"]) is list, "unavailable")
+    need(type(raw.get("private", [])) is list, "unavailable")
     now = time.time()
+    deadline = float("inf")
     for key, grant in raw["grants"].items():
         if grant.get("until", 0) and grant["until"] <= now:
             raw["grants"][key] = {
@@ -175,7 +185,13 @@ def current_policy(path):
                 "agent": False,
                 "grant_id": digest(canonical(["expired", grant])),
             }
-    return raw
+        elif grant.get("until", 0):
+            deadline = min(deadline, grant["until"])
+    return data, deadline, raw, digest(canonical(raw))
+
+
+def current_policy(path):
+    return source_snapshot(path.read_bytes())[2]
 
 
 class Catalog:
@@ -189,6 +205,20 @@ class Catalog:
         }
         self.glossary = doc["glossary"]
         self.key = secrets.token_bytes(32)
+        self.articles = Articles()
+        self._rules = None
+        self._lock = threading.Lock()
+        self._pages = OrderedDict()
+        self._page_lock = threading.Lock()
+
+    def source(self):
+        # Re-read the authoritative bytes, including on the final permission check.
+        # Only JSON decoding and canonicalization may be reused until the first expiry.
+        with self._lock:
+            data = self.policy.read_bytes()
+            if self._rules is None or self._rules[0] != data or time.time() >= self._rules[1]:
+                self._rules = source_snapshot(data)
+            return self._rules[2:]
 
     def open(self):
         c = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=8)
@@ -219,7 +249,7 @@ class Catalog:
         except (ValueError, TypeError):
             raise Problem("stale_cursor") from None
 
-    def authorize(self, callback, identity, pid="", ver="", cursor=""):
+    def authorize(self, callback, identity, pid="", ver="", cursor="", *, check_only=False):
         a = callback({**identity, "paper_id": pid, "version": ver, "cursor": cursor})
         need(isinstance(a, dict) and a.get("ok") is True)
         need(
@@ -230,21 +260,120 @@ class Catalog:
         need(
             type(a["expires_at"]) is int and (a["expires_at"] == 0 or a["expires_at"] > time.time())
         )
-        if not identity["project"] or a["mode"] == "all":
+        if identity["operation"] in ("discover", "collection"):
+            need(identity["project"] and a["mode"] == "all")
+            if identity["operation"] == "collection":
+                need(a["principal_role"] == "owner")
+        elif not identity["project"] or a["mode"] == "all":
             need(
                 a["principal_role"] == "owner"
                 and identity["operation"] != "agent"
                 and (identity["operation"] == "select" or not identity["project"])
             )
+        if identity["operation"] == "agent" and "allowed_parts" in a:
+            parts = a["allowed_parts"]
+            need(
+                type(parts) is list
+                and 1 <= len(parts) <= 100
+                and all(type(i) is int and 1 <= i <= 99999 for i in parts)
+            )
         if pid:
-            need(a.get("allow") is True and a["mode"] != "none")
+            need(a.get("allow") is True or (check_only and a.get("allow") is False))
+            need(a["mode"] != "none")
         return a
 
-    def grants(self, callback, ident, a):
+    def first_page_scope(self, db, q, ident, a, callback, policy):
+        """Try a bounded number of exact ID checks, without reading any result text.
+
+        This is a complete proof only if *every* candidate including the lookahead
+        is permitted. On a gap, use the full paginated scope before returning a page.
+        """
+        field = q.get("field", "metadata")
+        need(field in ("metadata", "fulltext"))
+        query = clean(q.get("query", ""), 200)
+        params = {"n": positive(q.get("limit", 16), 1, 30) + 1}
+        condition = "1"
+        if field == "fulltext":
+            need(len(query) >= 2 and any(w.isalnum() for w in query))
+            params["phrase"] = literal(self.glossary.get(query, query))
+            condition = "p.availability='ready' AND +p.rowid IN (SELECT rowid FROM original WHERE original MATCH :phrase)"
+        elif query:
+            need(any(c.isalnum() for c in query))
+            condition = metadata(query, params, "term", self.glossary, literal)
+        ids = db.execute(
+            f"SELECT p.pid,p.version FROM papers p WHERE {condition} ORDER BY p.year DESC,p.pid LIMIT :n",
+            params,
+        ).fetchall()
+        result = {}
+        for pid, ver in ids:
+            owner = a["principal_role"] == "owner"
+            if pid in policy["withdrawn"] or (not owner and pid in policy.get("private", [])):
+                return None
+            if (
+                field == "fulltext"
+                and not owner
+                and policy["grants"].get(pid + ":" + ver, {}).get("read", (pid, ver) in self.legacy)
+                is not True
+            ):
+                return None
+            item = self.authorize(callback, ident, pid, ver, check_only=True)
+            need(
+                all(
+                    item.get(k) == a.get(k)
+                    for k in ("principal_role", "mode", "scope_rev", "expires_at")
+                ),
+                "scope_changed",
+            )
+            if not item["allow"] or (field == "fulltext" and item.get("read") is not True):
+                return None
+            result[(pid, ver)] = item.get("read") is True
+        return result
+
+    def grants(self, callback, ident, a, *, first=None):
         if a["mode"] == "all":
             return None
         if a["mode"] == "none":
             return {}
+        # Only the trusted callback may opt into reusing continuation pages.
+        # The first page must be authorized live before and after every request.
+        ttl = a.get("scope_cache_seconds", 0)
+        page_key = None
+        deadline = 0
+        if (
+            ident["operation"] == "catalog"
+            and a.get("next_cursor")
+            and type(ttl) is int
+            and 0 < ttl <= 15
+        ):
+            page_key = digest(
+                canonical(
+                    [
+                        ident,
+                        a["scope_rev"],
+                        a["principal_role"],
+                        a["papers"],
+                        a["next_cursor"],
+                        a["expires_at"],
+                        ttl,
+                    ]
+                )
+            )
+            deadline = min(a["expires_at"] or float("inf"), time.time() + ttl)
+            probe = None
+            if first and len(a["papers"]) == 128:
+                db, q, gen, policy, source_rev = first
+                probe = digest(canonical([page_key, gen, source_rev, q]))
+            with self._page_lock:
+                for k in (page_key, probe):
+                    saved = self._pages.get(k)
+                    if saved and time.time() < saved[0]:
+                        self._pages.move_to_end(k)
+                        return saved[1]
+            if probe:
+                found = self.first_page_scope(db, q, ident, a, callback, policy)
+                if found is not None:
+                    self.remember(probe, deadline, found)
+                    return found
         keep = {}
         page = a
         seen = set()
@@ -265,20 +394,38 @@ class Catalog:
             need(cursor not in seen and len(seen) < 1000 and len(cursor) <= 256)
             seen.add(cursor)
             page = self.authorize(callback, ident, cursor=cursor)
+            deadline = min(deadline, page["expires_at"] or float("inf"))
             need(
                 page["scope_rev"] == a["scope_rev"]
                 and page["principal_role"] == a["principal_role"]
                 and page["mode"] == a["mode"],
                 "scope_changed",
             )
+        self.remember(page_key, deadline, keep)
         return keep
 
-    def visible(self, r, role, read, policy):
+    def remember(self, page_key, deadline, keep):
+        if page_key and deadline > time.time() and len(keep) <= 50000:
+            # Keep a small working set for alternating students. Lock only
+            # for bookkeeping, never across an authorization callback.
+            with self._page_lock:
+                now = time.time()
+                for k in [k for k, (expiry, _) in self._pages.items() if expiry <= now]:
+                    del self._pages[k]
+                self._pages[page_key] = (deadline, keep)
+                self._pages.move_to_end(page_key)
+                while (
+                    len(self._pages) > 32 or sum(len(v) for _, v in self._pages.values()) > 150000
+                ):
+                    self._pages.popitem(last=False)
+
+    def visible(self, r, role, read, policy, *, eligibility=False):
         k = (r["pid"], r["version"])
         entry = policy["grants"].get(":".join(k), {})
         allowed = entry.get("read", k in self.legacy) is True
         grant_agent = allowed and entry.get("agent", k in self.legacy) is True
         state = r["availability"]
+        eligible = state == "ready" and allowed and r["pid"] not in policy.get("private", [])
         can = bool(read and state == "ready" and (role == "owner" or allowed))
         if state == "ready" and not can:
             state = "local_only"
@@ -296,128 +443,240 @@ class Catalog:
             "first_part": begins if can else None,
             "availability": state,
             "capabilities": {
+                **(
+                    {
+                        "eligible_read": bool(eligible),
+                        "eligible_agent": bool(eligible and grant_agent),
+                    }
+                    if eligibility
+                    else {}
+                ),
                 "read": can,
-                "grant_read": bool(allowed and can),
-                "grant_agent": bool(grant_agent and can),
+                "grant_read": bool(eligible and can),
+                "grant_agent": bool(eligible and grant_agent and can),
             },
         }
 
-    def browse(self, db, q, ident, auth, scope, gen, policy):
+    def browse(self, db, q, ident, auth, scope, gen, policy, source_rev=None):
         query = clean(q.get("query", ""), 200)
         limit = positive(q.get("limit", 16), 1, 30)
+        field = q.get("field", "metadata")
+        op = ident["operation"]
+        need(field in ("metadata", "fulltext") and (op != "discover" or field == "metadata"))
         binding = digest(
-            canonical([ident, auth["scope_rev"], gen, query, q.get("field", "metadata"), policy])
+            canonical(
+                [
+                    ident,
+                    auth["scope_rev"],
+                    gen,
+                    query,
+                    field,
+                    source_rev or digest(canonical(policy)),
+                    auth.get("filters"),
+                ]
+            )
         )
         offset = self.offset(clean(q.get("cursor", ""), 4096), binding)
-        params = {"lim": limit + 1, "skip": offset, "blocked": json.dumps(policy["withdrawn"])}
-        joins = ""
-        access = "1"
-        if scope is not None:
+        blocked = list(policy["withdrawn"])
+        if auth["principal_role"] != "owner" or op in ("discover", "collection"):
+            blocked.extend(policy.get("private", []))
+        args = {"lim": limit + 1, "skip": offset, "blocked": json.dumps(blocked)}
+        where = ["p.pid NOT IN (SELECT value FROM json_each(:blocked))"]
+        if op == "collection":
+            try:
+                where.append(collection(auth.get("filters"), args, self.glossary, literal))
+            except ValueError:
+                raise Problem("denied") from None
+        if field == "fulltext":
+            need(op != "select" or auth["principal_role"] == "owner")
+            need(len(query) >= 2 and any(w.isalnum() for w in query))
+            args["phrase"] = literal(self.glossary.get(query, query))
+            where.append("p.availability='ready'")
+            # Keep the year/id index scan in display order, stopping at the page
+            # boundary. Unary + prevents a random table lookup per matching FTS id.
+            where.append("+p.rowid IN (SELECT rowid FROM original WHERE original MATCH :phrase)")
+        elif query:
+            need(any(c.isalnum() for c in query))
+            where.append(metadata(query, args, "term", self.glossary, literal))
+
+        # Restrict scoped searches before sorting. Never enumerate the private library
+        # for a student with only a few accessible items.
+        if op == "collection":
+            approved = set(self.legacy)
+            for key, grant in policy["grants"].items():
+                k = tuple(key.split(":"))
+                if grant.get("read") is True:
+                    approved.add(k)
+                else:
+                    approved.discard(k)
+            scope = {k: False for k in approved}
+            where.append("p.availability='ready'")
+        elif field == "fulltext" and scope is not None and len(scope) < 1024:
+            scope = {
+                k: True
+                for k, ok in scope.items()
+                if ok
+                and (
+                    auth["principal_role"] == "owner"
+                    or policy["grants"].get(":".join(k), {}).get("read", k in self.legacy) is True
+                )
+            }
+
+        if scope is None:
+            tables = "papers p"
+            access = "0" if op == "discover" else "1"
+        elif len(scope) >= 1024:
+            # A large scope should not require constructing and sorting a second
+            # copy of every eligible row just to return a single short page.
+            def permission(pid, ver):
+                k = (pid, ver)
+                if k not in scope:
+                    return -1
+                if (
+                    field == "fulltext"
+                    and op != "collection"
+                    and (
+                        not scope[k]
+                        or (
+                            auth["principal_role"] != "owner"
+                            and policy["grants"]
+                            .get(pid + ":" + ver, {})
+                            .get("read", k in self.legacy)
+                            is not True
+                        )
+                    )
+                ):
+                    return -1
+                return int(scope[k])
+
+            db.create_function("permitted", 2, permission, deterministic=True)
+            access = "permitted(p.pid,p.version)"
+            tables = "papers p"
+            where.append(access + ">=0")
+        else:
             if not scope:
                 return [], ""
-            params["scope"] = json.dumps([[k[0], k[1], int(can)] for k, can in scope.items()])
-            joins = " JOIN json_each(:scope) s ON p.pid=json_extract(s.value,'$[0]') AND p.version=json_extract(s.value,'$[1]')"
-            access = "json_extract(s.value,'$[2]')"
-        where = "p.pid NOT IN (SELECT value FROM json_each(:blocked))"
-        order = "p.year DESC,p.pid"
-        prefix = ""
-        field = q.get("field", "metadata")
-        need(field in ("metadata", "fulltext"))
-        if field == "fulltext":
-            need(ident["operation"] != "select" or auth["principal_role"] == "owner")
-            need(len(query) >= 2 and any(w.isalnum() for w in query))
-            params["query"] = literal(self.glossary.get(query, query))
-            where += (
-                " AND p.availability='ready' AND ("
-                + access
-                + ") AND p.rowid IN (SELECT rowid FROM original WHERE original MATCH :query)"
+            args["scope"] = json.dumps(
+                [(pid, version, int(ok)) for (pid, version), ok in scope.items()]
             )
-            if auth["principal_role"] != "owner":
-                available = [
-                    p + ":" + v
-                    for p, v in self.legacy
-                    if policy["grants"].get(p + ":" + v, {}).get("read", True) is True
-                ] + [k for k, v in policy["grants"].items() if v.get("read") is True]
-                params["approved"] = json.dumps(available)
-                where += " AND (p.pid||':'||p.version) IN (SELECT value FROM json_each(:approved))"
-        elif query:
-            doi = normalize_doi(query)
-            if doi.startswith("10.") and "/" in doi:
-                where += " AND p.doi=:doi"
-                params["doi"] = doi
-            elif HEX.fullmatch(query):
-                where += " AND p.pid=:pid"
-                params["pid"] = query
-            elif re.fullmatch(r"(19|20)\d\d", query):
-                where += " AND p.year=:yr"
-                params["yr"] = int(query)
-            else:
-                need(any(c.isalnum() for c in query))
-                phrase = self.glossary.get(query, query)
-                params["query"] = literal(phrase)
-                where += " AND p.rowid IN (SELECT rowid FROM catalog WHERE catalog MATCH :query)"
+            tables = "json_each(:scope) s CROSS JOIN papers p ON p.pid=json_extract(s.value,'$[0]') AND p.version=json_extract(s.value,'$[1]')"
+            access = "0" if op in ("discover", "collection") else "json_extract(s.value,'$[2]')"
+
         sql = (
-            prefix
-            + f"SELECT p.pid,p.version,p.title,p.authors,p.venue,p.year,p.doi,p.availability,{access} AS allowed FROM papers p {joins} WHERE {where} ORDER BY {order} LIMIT :lim OFFSET :skip"
+            f"SELECT {META}, {access} AS allowed FROM {tables} WHERE "
+            + " AND ".join(where)
+            + " ORDER BY p.year DESC,p.pid LIMIT :lim OFFSET :skip"
         )
-        vals = list(db.execute(sql, params))
+        vals = list(db.execute(sql, args))
         results = [
-            self.visible(r, auth["principal_role"], bool(r["allowed"]), policy)
+            self.visible(
+                r,
+                auth["principal_role"],
+                bool(r["allowed"]),
+                policy,
+                eligibility=op in ("discover", "collection"),
+            )
             for r in vals[:limit]
         ]
         return results, self.cursor(binding, offset + limit) if len(vals) > limit else ""
+
+    def describe_many(self, db, papers, a, scope, policy):
+        need(type(papers) is list and 1 <= len(papers) <= 30)
+        items = []
+        seen = set()
+        for paper in papers:
+            need(type(paper) is dict and set(paper) == {"paper_id", "version"})
+            pid = clean(paper["paper_id"])
+            ver = clean(paper["version"])
+            need(HEX.fullmatch(pid) and (not ver or HEX.fullmatch(ver)) and pid not in seen)
+            seen.add(pid)
+            need(scope is None or (pid, ver) in scope)
+            need(
+                pid not in policy["withdrawn"]
+                and (a["principal_role"] == "owner" or pid not in policy.get("private", []))
+            )
+            r = db.execute(
+                f"SELECT {META} FROM papers p WHERE pid=? AND version=?", (pid, ver)
+            ).fetchone()
+            need(r is not None)
+            items.append(self.visible(r, a["principal_role"], True, policy))
+        return items
 
     def handle(self, q, callback, log):
         who = context(q)
         tool = q["tool"]
         op = who["operation"]
-        catalog = tool in ("catalog.search", "catalog.describe")
-        need(op in (("select", "catalog") if catalog else ("read", "agent")))
-        common = set(KEYS) | {"tool"}
+        catalog = tool in ("catalog.search", "catalog.describe", "catalog.describe_many")
+        need(
+            op
+            in (("select", "catalog", "discover", "collection") if catalog else ("read", "agent"))
+        )
+        need(op != "collection" or tool == "catalog.search")
+        need(tool != "catalog.describe_many" or op == "select")
+        common = set(who) | {"tool"}
+        multi = tool in ("catalog.search", "catalog.describe_many")
         extra = {
             "catalog.search": {"cursor", "query", "limit", "field"},
             "catalog.describe": set(),
+            "catalog.describe_many": {"papers"},
             "search": {"query", "section", "limit"},
             "fetch": {"part"},
             "context": {"part", "radius"},
         }
         need(
             tool in extra
-            and set(q)
-            <= common
-            | extra[tool]
-            | ({"paper_id", "version"} if tool != "catalog.search" else set())
+            and set(q) <= common | extra[tool] | ({"paper_id", "version"} if not multi else set())
         )
         pid = clean(q.get("paper_id", ""))
         ver = clean(q.get("version", ""))
-        if tool != "catalog.search":
+        if not multi:
             need(
                 HEX.fullmatch(pid)
                 and (HEX.fullmatch(ver) or tool == "catalog.describe" and not ver)
             )
         a = self.authorize(callback, who, pid, ver)
-        policy = current_policy(self.policy)
-        source_rev = digest(canonical(policy))
+        if op == "agent" and "allowed_parts" in a:
+            need(tool == "fetch" and q.get("part") in a["allowed_parts"])
+        policy, source_rev = self.source()
         need(pid not in policy["withdrawn"])
+        need(
+            pid not in policy.get("private", [])
+            or (a["principal_role"] == "owner" and op not in ("agent", "discover", "collection"))
+        )
         details = {}
         nxt = ""
         with contextlib.closing(self.open()) as db:
             db.execute("begin")
-            gen = db.execute("SELECT generation FROM publication WHERE id=1").fetchone()[0]
+            gen, published = db.execute(
+                "SELECT generation,updated FROM publication WHERE id=1"
+            ).fetchone()
             need(HEX32.fullmatch(gen), "unavailable")
-            if tool == "catalog.search":
-                scope = self.grants(callback, who, a)
-                items, nxt = self.browse(db, q, who, a, scope, gen, policy)
+            if catalog:
+                details["published_at"] = int(published)
+            if tool == "catalog.describe_many":
+                items = self.describe_many(
+                    db, q.get("papers"), a, self.grants(callback, who, a), policy
+                )
+            elif tool == "catalog.search":
+                first = (db, q, gen, policy, source_rev) if not q.get("cursor") else None
+                scope = self.grants(callback, who, a, first=first)
+                items, nxt = self.browse(db, q, who, a, scope, gen, policy, source_rev)
                 phrase = clean(q.get("query", ""), 200)
                 details.update(
                     lookup=self.glossary.get(phrase, phrase), field=q.get("field", "metadata")
                 )
             else:
-                r = db.execute("SELECT rowid,* FROM papers WHERE pid=?", (pid,)).fetchone()
+                r = db.execute(
+                    f"SELECT {META},p.object FROM papers p WHERE p.pid=?", (pid,)
+                ).fetchone()
                 need(r is not None)
                 need(not ver or ver == r["version"], "version_unavailable")
                 m = self.visible(
-                    r, a["principal_role"], op != "catalog" or a.get("read") is True, policy
+                    r,
+                    a["principal_role"],
+                    op != "discover" and (op != "catalog" or a.get("read") is True),
+                    policy,
+                    eligibility=op == "discover",
                 )
                 if catalog:
                     items = [m]
@@ -426,12 +685,18 @@ class Catalog:
                         m["capabilities"]["read"]
                         and (op != "agent" or m["capabilities"]["grant_agent"])
                     )
-                    content = {
-                        x["part"]: x for x in parsed(r["packed"], m, self.legacy.get((pid, ver)))
-                    }
+
+                    def load():
+                        packed = db.execute(
+                            "SELECT packed FROM papers WHERE pid=?", (pid,)
+                        ).fetchone()[0]
+                        return parsed(packed, m, self.legacy.get((pid, ver)))
+
+                    article = self.articles.load((pid, ver, r["object"]), load)
+                    content = article.items
                     if tool == "search":
                         indices, details = lookup_article(
-                            content,
+                            article,
                             clean(q.get("query")),
                             clean(q.get("section", "Body")),
                             positive(q.get("limit", 8), 1, 20),
@@ -475,9 +740,21 @@ class Catalog:
         )
         need(len(data) <= MAX_PAYLOAD, "unavailable")
         z = self.authorize(callback, who, pid, ver)
+        if a.get("scope_cache_seconds") and op == "catalog":
+            need(
+                all(
+                    a.get(k) == z.get(k)
+                    for k in ("scope_cache_seconds", "papers", "next_cursor", "expires_at")
+                ),
+                "scope_changed",
+            )
         need(
-            all(z.get(k) == a.get(k) for k in ("scope_rev", "mode", "principal_role", "read"))
-            and current_policy(self.policy) == policy,
+            all(
+                z.get(k) == a.get(k)
+                for k in ("scope_rev", "mode", "principal_role", "read", "filters", "allowed_parts")
+            )
+            and self.source()[1] == source_rev
+            and (not a["expires_at"] or time.time() < a["expires_at"]),
             "scope_changed",
         )
         with contextlib.closing(self.open()) as c:
@@ -493,6 +770,12 @@ class Catalog:
                 "source_rev": source_rev,
                 "who": digest(canonical(who)),
                 "tool": tool,
+                "operation": op,
+                "editions": [
+                    digest(canonical([item["paper_id"], item["version"]])) for item in items
+                ]
+                if catalog
+                else [],
                 "paper_id": pid,
                 "version": ver,
                 "count": len(items),

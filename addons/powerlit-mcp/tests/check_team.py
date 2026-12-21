@@ -146,6 +146,43 @@ def test_no_write_or_passthrough(monkeypatch):
         team.Agent("")
 
 
+def test_v2_edition_without_doi_and_private_parts(monkeypatch):
+    spec = {"paper_id": "a" * 64, "version": "2" * 64}
+    task = {
+        "id": TASK,
+        "title": "synthetic",
+        "question": "Q",
+        "case": "doc_example",
+        "doi": "",
+        "expires": 500,
+        "visibility": "private",
+        "allowed_parts": [14],
+        **spec,
+    }
+    local = Local({"tasks": [task]})
+    monkeypatch.setattr(team.http.client, "HTTPSConnection", local)
+    reader = team.Agent(USER_KEY)
+    assert reader.read("tasks")["tasks"] == [task]
+    task["allowed_parts"] = [True]
+    assert not reader.read("tasks")["ok"]
+    value = sample()
+    value.pop("case")
+    value.update(spec)
+    token = sha256(
+        json.dumps(
+            [1, spec["paper_id"], "original", spec["version"]], separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+    row = value["items"][0]
+    row.update(spec, doi="", source_grant_id="c" * 64, fragment_id=token + ".14")
+    local.payload = value
+    assert reader.read("fetch", task=TASK, part=14)["items"][0]["paper_id"] == spec["paper_id"]
+    row["paper_id"] = "d" * 64
+    assert not reader.read("fetch", task=TASK, part=14)["ok"]
+    value["paper_id"] = "d" * 64
+    assert not reader.read("fetch", task=TASK, part=14)["ok"]
+
+
 def test_reject_wrong_locator_and_leaks(monkeypatch):
     local = Local(sample())
     monkeypatch.setattr(team.http.client, "HTTPSConnection", local)

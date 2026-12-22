@@ -38,8 +38,8 @@ def checksum(p):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def normalize_people(text):
-    names = json.loads(text or "[]")
+def _old_byline(names):
+    """Reproduce pre-upgrade signatures without republishing every unchanged paper."""
     if type(names) is not list:
         return ""
     return ", ".join(
@@ -47,6 +47,57 @@ def normalize_people(text):
         for x in names
         if isinstance(x, (str, dict))
     )[:2400]
+
+
+def normalize_people(text):
+    """Keep author order. Omit an ambiguous byline rather than silently dropping names."""
+    try:
+        records = json.loads(text or "[]")
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(records, list):
+        return ""
+    people = []
+    for row in records:
+        if isinstance(row, str):
+            label = row
+        elif isinstance(row, dict):
+            label = row.get("name") or row.get("literal")
+            if not label:
+                parts = [row.get(k) for k in ("given", "family") if row.get(k)]
+                if any(not isinstance(p, str) for p in parts):
+                    return ""
+                label = " ".join(parts)
+        else:
+            return ""
+        if not isinstance(label, str):
+            return ""
+        label = " ".join(label.split()).strip(" ,;")
+        if (
+            not any(c.isalpha() for c in label)
+            or PRIVATE.search(label)
+            or re.search(r"[@/\\<>]", label)
+        ):
+            return ""
+        people.append(label)
+    result = ", ".join(people)
+    return result if len(result) <= 2400 else ""
+
+
+def _unchanged(old, sig, meta, authors, match):
+    if old["sig"] == sig:
+        return True
+    if "byline_sig" in old:
+        return old["byline_sig"] == sig
+    # A large pre-existing library can exceed the automated batch threshold
+    # on an author-format change alone. Preserve its immutable previous objects.
+    try:
+        legacy = _old_byline(json.loads(authors or "[]"))
+    except (ValueError, TypeError):
+        return False
+    if legacy.strip(" ,;") or not meta["authors"]:
+        return False
+    return old["sig"] == digest(canonical([meta | {"authors": legacy}, match]))
 
 
 def rows(path):
@@ -151,8 +202,8 @@ def project(library, drive, state):
         match = receipt[ref][1] if ref else ""
         sig = digest(canonical([meta, match]))
         old = previous.get("catalog", {}).get(pid)
-        if old and old["sig"] == sig and (cache / old["object"]).is_file():
-            catalog[pid] = old
+        if old and (cache / old["object"]).is_file() and _unchanged(old, sig, meta, authors, match):
+            catalog[pid] = old if old["sig"] == sig else old | {"byline_sig": sig}
         else:
             doc = article(library, pid, meta, doi, ref, match)
             data = canonical(doc)

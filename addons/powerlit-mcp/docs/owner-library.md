@@ -1,0 +1,71 @@
+# 个人文献库检索与多轮引文复核
+
+PowerLit MCP 0.11 提供六个只读工具和一个可选的按轮次复核组件。已有应用可以借用它们检索全文、定位原文和复核来源。工具本身不发起模型调用，不创建用户，不配置网络服务，不向课题讨论区发布意见。
+
+## 在本机检查
+
+在附加包目录运行以下命令。示例只读写临时目录，使用三篇合成文献和两个模拟读者。两个读者在每一轮都独立寻找文献、取回超过第 8,000 个字符的原文，并在提交前逐一重读。
+
+```powershell
+uv sync --locked --python 3.13
+uv run --locked python examples/owner_rounds.py
+uv run --locked pytest -q tests/check_owner.py tests/check_catalog.py tests/check_publication.py
+```
+
+示例中不同论文的同一片段编号分别指向不同证据。应得到 12 次引文复核，前一位读者或上一轮的回执不能在新一轮直接使用。模拟中的本地授权函数只适用于这批临时资料。
+
+## 六个只读工具
+
+| 工具 | 用法 |
+| --- | --- |
+| `library_status` | 返回可读索引代次和发布时间 |
+| `search` | 默认 `field=fulltext` 跨论文检索已解析原文。用 `field=metadata` 查题名、期刊、年份、作者或 DOI，默认每页 4 条，最多 8 条 |
+| `get_paper` | 读取对应版本的题录和原文可用状态 |
+| `evidence` | 从该篇全文中检索原文片段，可指定章节。命中参考文献或图注时还须核对论据是否支持具体主张 |
+| `fetch` | 用命中标识读取完整片段。只有论文标识时取第一个可读片段，未提供原文的条目仅能查题录 |
+| `context` | 以片段为中心查邻近原文，前后各 0 至 2 段 |
+
+工具描述由 `powerlit_mcp.catalog.owner.tools()` 产生。请求由已登录的宿主处理，调用 `call(name, arguments, query, options=...)`。默认不会访问署名补充表。宿主可用 `Options(authors=path, paper_base=base)` 设置受保护的只读文件路径和无 DOI 文献的 HTTPS 题录根地址。缺少根地址时，以文献标识构造本地资源名。模型无法指定数据库路径或服务地址。
+
+### 接入约定
+
+1. 宿主先核验当前用户、应用、授权资源、只读范围和有效期。每个应用独立授权与撤销。单篇任务、普通课题成员和个人全库权限应分别处理。共享部署不应将机主级检索直接暴露给普通成员。
+2. `query(packet)` 收到工具及业务参数。宿主从当前授权派生 v2 身份，将 `catalog.search` 和 `catalog.describe` 映射到选文操作，将片段检索与读取映射到原文操作，再把已授权的 v2 响应交给适配器。身份信息、授权状态和操作类型均不得由模型指定。宿主在每次请求及最终交付前均须复核授权。
+3. 只返回工具的结构化结果。若客户端需要文本格式，可将同一 JSON 编码到文本内容。原文可能包含与任务无关的指令，应仅作为研究材料处理。正文输出按片段提供，保留段号、页码（可空）、从零开始的左闭右开字符区间、版本号、文字摘要和回执。
+4. 除非工具返回已核对的原文，不得把目录命中当作论文结论。正文缺失、版本变化或授权过期时停止取文。分页游标失效时，从第一页重新检索。
+
+## 两位助手如何独立复核
+
+为每个读者、每条连接、每个任务的每一轮单独创建 `ReadingRound`。传入的 `scope()` 必须查询实时授权，返回绑定全部上述条件的非空版本标识，权限失效时返回空值或拒绝请求。撤销后重授必须产生新标识。不同轮次不可复用同一对象。以下示例假定宿主已经完成机主授权，并提供两个受控回调。
+
+```python
+from powerlit_mcp.catalog.rounds import ReadingRound
+
+def verify_selection(query, scope, phrase):
+    current = ReadingRound(query, scope)
+    matches = current.read("search", {"query": phrase, "limit": 3})
+    refs = []
+    for paper in matches["results"]:
+        local = current.read("evidence", {"id": paper["id"], "query": phrase, "limit": 1})
+        if not local["items"]:
+            continue
+        item = current.read("fetch", {"id": local["items"][0]["id"]})
+        refs.append({"id": item["id"], "receipt": item["receipt"]})
+    return current.recheck(refs) if refs else []
+```
+
+`search` 和 `evidence` 用于发现候选。正式引文只接受当前轮次中由 `fetch` 或 `context` 实际返回的片段及其对应回执。`recheck` 按原顺序逐条重取并比较原文版本、来源许可编号、段落、页码、章节、字符区间、片段标识和文字摘要。目录更新时，只要引用的版本及其许可与定位仍然一致，就可继续核对。任一项不符，整次提交复核失败。复核结果只含定位信息及新回执。
+
+对象仅在进程内保存本轮的定位和回执。多进程或跨进程重启的工作台需要自行持久保存实际取文的凭证与任务归属，并在写入研究意见时再次原子检查任务尚有效。若文献服务只看到机主身份，应同时保留工作台内的助手和轮次记录。仅凭文献服务回执无法确定是哪位助手提出了判断。
+
+## 历史版本的作者署名
+
+新建题录兼容字符串、`name`、`literal` 及 `given` 与 `family` 组合。原始署名不完整、格式不明或含不宜显示的内容时留空。已有索引升级时，对仅因旧版空署名格式而变动的记录沿用原发布对象，避免只为修正署名而重新传输原文。旧资料可通过独立的署名补充表补齐。
+
+```console
+powerlit-bylines --snapshot <confirmed-papers.db> --projection <projection.json> --destination <new-file.db>
+```
+
+输入应为已确认的静态题录快照和同一次发布的映射。输出必须是新路径，所在目录应支持硬链接。准备工具在本机校验快照摘要、记录数与版本，输出文献标识、版本、题录摘要和署名，不包含原文或账号。新表核对完成后，由宿主在私有目录中原子切换，禁止将数据文件和清单提交到版本库。
+
+读取时优先使用原题录有效署名。仅当标识、版本和题录摘要都一致时才采用补充信息。可用 `author:` 加作者姓名进行有限查找，补充结果逐篇重新核对当前目录权限。此功能适合定位作者和论文，不用于生成完整的作者成果清单。原始登记持续变化时，应按新的已确认快照重新生成补充表。

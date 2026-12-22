@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "powerlit-mcp"
-version = "0.10.0"
+version = "0.11.0"
 description = "Optional local read-only literature retrieval for PowerLit"
 requires-python = ">=3.12,<3.15"
 dependencies = [
@@ -28,6 +28,7 @@ powerlit-publish = "powerlit_mcp.catalog.publish:main"
 powerlit-relay = "powerlit_mcp.catalog.relay:main"
 powerlit-ingest = "powerlit_mcp.catalog.ingest:cli"
 powerlit-catalog = "powerlit_mcp.catalog.server:main"
+powerlit-bylines = "powerlit_mcp.catalog.bylines:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

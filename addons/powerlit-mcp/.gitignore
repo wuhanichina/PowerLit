@@ -33,3 +33,9 @@ batches/
 *.sqlite-journal
 policy.local.json
 grants.json
+projection.json
+baseline.json
+latest-relay.json
+authors-published.json
+byline_pins.json
+receipts.json

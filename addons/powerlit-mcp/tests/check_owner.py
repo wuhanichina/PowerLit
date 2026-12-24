@@ -480,6 +480,71 @@ class TestOwner(unittest.TestCase):
         with self.assertRaises(Problem):
             self.e.call(self.e.owner | packet, lambda x: self.e.auth(x) | {"read": False})
 
+    def test_trusted_reader_boundaries(self):
+        e = self.e
+        e.send(
+            [
+                e.record(e.pid, e.ver, "shared demand") | {"volume": "5", "issue": "1"},
+                e.record(e.peer, e.ver, "private demand") | {"volume": "5", "issue": "1"},
+            ]
+        )
+        e.policy.write_text(json.dumps({"grants": {}, "withdrawn": [], "private": [e.peer]}))
+        auth = lambda x: e.auth(x) | {"principal_role": "trusted_reader"}
+        packet = e.owner | {"tool": "catalog.search", "query": "demand", "field": "fulltext"}
+        result = e.call(packet, auth)
+        self.assertEqual([r["paper_id"] for r in result["items"]], [e.pid])
+        self.assertEqual(
+            result["items"][0]["capabilities"],
+            {"read": True, "grant_read": False, "grant_agent": False},
+        )
+        scope = {"journal": "Journal", "volume": "5"}
+        stats = packet | scope | {"field": "issue_phrase"}
+        self.assertEqual(e.call(stats, auth)["counts"]["matched"], 1)
+        self.assertEqual(e.call(stats)["counts"]["matched"], 2)
+        batch = e.owner | {
+            "tool": "catalog.search",
+            "field": "issue_batch",
+            "queries": ["demand"],
+            "scopes": [scope],
+        }
+        cell = e.call(batch, auth)["cells"][0]
+        self.assertEqual((cell["indexed"], cell["readable"], cell["matched"]), (1, 1, 1))
+        fetch = e.owner | {
+            "operation": "read",
+            "tool": "fetch",
+            "paper_id": e.pid,
+            "version": e.ver,
+            "part": 2,
+        }
+        self.assertIn("shared demand", e.call(fetch, auth)["items"][0]["text"])
+        for denied in [
+            fetch | {"paper_id": e.peer},
+            packet | {"project": "alpha"},
+            e.owner | {"tool": "catalog.describe", "paper_id": e.peer, "version": e.ver},
+            e.owner | {"tool": "catalog.describe_many", "papers": []},
+        ]:
+            with self.assertRaises(Problem):
+                e.call(denied, auth)
+        for update in [{"read": False}, {"allow": False}, {"mode": "subset"}]:
+            with self.assertRaises(Problem):
+                e.call(packet, lambda x, u=update: auth(x) | u)
+        e.policy.write_text(json.dumps({"grants": {}, "withdrawn": [e.pid], "private": [e.peer]}))
+        self.assertEqual(e.call(batch, auth)["cells"][0]["indexed"], 0)
+        e.policy.write_text(
+            json.dumps(
+                {
+                    "grants": {e.pid + ":" + e.ver: {"read": False}},
+                    "withdrawn": [],
+                    "private": [e.peer],
+                }
+            )
+        )
+        self.assertEqual(e.call(batch, auth)["cells"][0]["indexed"], 0)
+        self.assertEqual(e.call(packet, auth)["items"], [])
+        with self.assertRaises(Problem):
+            e.call(fetch, auth)
+        self.assertIn("shared demand", e.call(fetch)["items"][0]["text"])
+
     def test_issue_permissions(self):
         packet = {
             "tool": "catalog.search",

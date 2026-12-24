@@ -137,3 +137,9 @@ powerlit-bylines --snapshot <confirmed-papers.db> --projection <projection.json>
 压力测试选取 Renewable Energy 收录篇数最多的 12 卷。12 卷 × 8 词、6 卷 × 16 词在有索引时分别用时 2.80、4.00 秒。分别进行双并发测试时，前一种约 5.1 秒，后一种触发 7 秒超时。无加速索引时两种满额请求均超时。大批量宜按卷期分组顺序执行，每组保留所有表达，避免重复读取同一卷的论文。
 
 旧工具列表仍只有 search 时，使用 field=metadata，query 填 `issues:IEEE Transactions on Power Systems|40/2,33/1;Renewable Energy|256::power balance;power flow;optimal power flow`。同刊卷期用逗号分隔，卷号后可加 /期号。双冒号前后分别是范围和表达，均用分号分组。限 128 字符，默认每格返回 1 个 ID。包含分隔符或更长的请求请直接用 issue_stats。两种写法共用同一统计和授权流程。
+
+## 可信读者（Trusted Reader）
+
+独立读者用自己的 ChatGPT 账户访问七个只读工具。读取服务仅在机主全库和独立可信读者两种个人身份下开放全库统计。可信读者默认可以检索现有及新增科研文献，不能访问已撤回、标为私有或当前版本明确禁止共享的论文。这些论文同时从搜索、统计分母和原文读取中排除。只有可读的解析原文用于表达统计。
+
+读者账户不加入任何课题，不授予转授权、研究任务或管理权限。授权可以永久有效或在指定的北京时间结束。登录会话、OAuth 凭据的有效期与读者资格独立。到期和撤销均在读取前、交付前复核。

@@ -342,13 +342,23 @@ class Catalog:
         need(isinstance(a, dict) and a.get("ok") is True)
         need(
             a["mode"] in ("all", "subset", "none")
-            and a["principal_role"] in ("owner", "teacher", "student")
+            and a["principal_role"] in ("owner", "trusted_reader", "teacher", "student")
         )
         need(isinstance(a["scope_rev"], str) and a["scope_rev"])
         need(
             type(a["expires_at"]) is int and (a["expires_at"] == 0 or a["expires_at"] > time.time())
         )
-        if identity["operation"] in ("discover", "collection"):
+        if a["principal_role"] == "trusted_reader":
+            need(
+                not identity["project"]
+                and identity["operation"] in ("select", "read")
+                and a["mode"] == "all"
+                and a.get("read") is True
+                and a.get("allow") is True
+                and not a.get("filters")
+                and not a.get("allowed_parts")
+            )
+        elif identity["operation"] in ("discover", "collection"):
             need(identity["project"] and a["mode"] == "all")
             if identity["operation"] == "collection":
                 need(a["principal_role"] == "owner")
@@ -514,7 +524,11 @@ class Catalog:
         grant_agent = allowed and entry.get("agent", k in self.legacy) is True
         state = r["availability"]
         eligible = state == "ready" and allowed and r["pid"] not in policy.get("private", [])
-        can = bool(read and state == "ready" and (role == "owner" or allowed))
+        if role == "trusted_reader":
+            eligible = False
+            can = bool(read and state == "ready" and r["pid"] not in policy.get("private", []))
+        else:
+            can = bool(read and state == "ready" and (role == "owner" or allowed))
         if state == "ready" and not can:
             state = "local_only"
         begins = self.legacy[k]["meta"]["parts"][0] if k in self.legacy else 1
@@ -576,7 +590,7 @@ class Catalog:
             except ValueError:
                 raise Problem("denied") from None
         if field == "fulltext":
-            need(op != "select" or auth["principal_role"] == "owner")
+            need(op != "select" or auth["principal_role"] in ("owner", "trusted_reader"))
             need(len(query) >= 2 and any(w.isalnum() for w in query))
             args["phrase"] = literal(self.glossary.get(query, query))
             where.append("p.availability='ready'")
@@ -690,14 +704,16 @@ class Catalog:
             items.append(self.visible(r, a["principal_role"], True, policy))
         return items
 
-    def issue_phrase(self, db, q, policy, deadline):
+    def issue_phrase(self, db, q, policy, deadline, role="owner"):
         need(not q.get("cursor"))
         scope = {k: q[k] for k in ("journal", "volume", "issue") if k in q}
-        rows = self.issue_matrix(db, [scope], [q.get("query")], policy, deadline, q.get("limit", 4))
+        rows = self.issue_matrix(
+            db, [scope], [q.get("query")], policy, deadline, q.get("limit", 4), role
+        )
         row = rows[0]
         return row.pop("examples"), row
 
-    def issue_matrix(self, db, scopes, queries, policy, deadline, limit):
+    def issue_matrix(self, db, scopes, queries, policy, deadline, limit, role="owner"):
         def check_time():
             need(time.monotonic() < deadline, "statistics_timeout")
 
@@ -740,7 +756,10 @@ class Catalog:
             ).fetchone(),
             "unavailable",
         )
+        need(role in ("owner", "trusted_reader"))
         withdrawn = set(policy["withdrawn"])
+        if role == "trusted_reader":
+            withdrawn.update(policy.get("private", []))
         with paragraph_index.open_index(self.path) as index:
             for journal, group in groups.items():
                 missing = missing_volume = 0
@@ -775,7 +794,7 @@ class Catalog:
                     r = db.execute(
                         f"SELECT {META},p.object FROM papers p WHERE pid=?", (pid,)
                     ).fetchone()
-                    m = self.visible(r, "owner", True, policy)
+                    m = self.visible(r, role, True, policy)
                     if not m["capabilities"]["read"]:
                         continue
                     key = (pid, r["version"])
@@ -860,6 +879,8 @@ class Catalog:
                 and (HEX.fullmatch(ver) or tool == "catalog.describe" and not ver)
             )
         a = self.authorize(callback, who, pid, ver)
+        if a["principal_role"] == "trusted_reader":
+            need(tool != "catalog.describe_many")
         if op == "agent" and "allowed_parts" in a:
             need(tool == "fetch" and q.get("part") in a["allowed_parts"])
         policy, source_rev = self.source()
@@ -878,6 +899,19 @@ class Catalog:
                 "SELECT generation,updated FROM publication WHERE id=1"
             ).fetchone()
             need(HEX32.fullmatch(gen), "unavailable")
+            if a["principal_role"] == "trusted_reader":
+                # Explicit edition restrictions override the shared library default.
+                excluded = set(policy["withdrawn"])
+                for edition, grant in policy["grants"].items():
+                    if grant.get("read") is True:
+                        continue
+                    key, _, version = edition.partition(":")
+                    if db.execute(
+                        "SELECT 1 FROM papers WHERE pid=? AND version=?", (key, version)
+                    ).fetchone():
+                        excluded.add(key)
+                need(pid not in excluded)
+                policy = policy | {"withdrawn": list(excluded)}
             if catalog:
                 details["published_at"] = int(published)
             if tool == "catalog.describe_many":
@@ -887,7 +921,7 @@ class Catalog:
             elif stats:
                 need(
                     op in ("select", "catalog")
-                    and a["principal_role"] == "owner"
+                    and a["principal_role"] in ("owner", "trusted_reader")
                     and a["mode"] == "all"
                     and not a.get("filters")
                     and not who["project"]
@@ -902,6 +936,7 @@ class Catalog:
                         policy,
                         started + 7,
                         q.get("limit", 1),
+                        a["principal_role"],
                     )
                     items = []
                     for cell in cells:
@@ -910,7 +945,9 @@ class Catalog:
                         ]
                     details["cells"] = cells
                 else:
-                    items, details["counts"] = self.issue_phrase(db, q, policy, started + 7)
+                    items, details["counts"] = self.issue_phrase(
+                        db, q, policy, started + 7, a["principal_role"]
+                    )
             elif tool == "catalog.search":
                 first = (db, q, gen, policy, source_rev) if not q.get("cursor") else None
                 scope = self.grants(callback, who, a, first=first)

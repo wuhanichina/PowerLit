@@ -4,10 +4,11 @@ import contextlib
 import json
 import sqlite3
 import unittest
+from pathlib import Path
 
 import check_catalog
 
-from powerlit_mcp.catalog import bylines, prepare
+from powerlit_mcp.catalog import bylines, paragraph_index, prepare
 from powerlit_mcp.catalog import owner as m
 from powerlit_mcp.catalog.reader import Problem
 from powerlit_mcp.catalog.rounds import ReadingRound
@@ -164,6 +165,108 @@ class TestOwner(unittest.TestCase):
         self.assertIsNone(self.stats(issue="1")["matched_fraction"])
         self.e.policy.write_text(json.dumps({"grants": {}, "withdrawn": ["3" * 64]}))
         self.assertEqual(self.stats()["matched"], 1)
+
+    def test_paragraph_index_equivalence(self):
+        from unittest.mock import patch
+
+        docs = [
+            "x" * 1435 + "superpower balance " + "x" * 200,
+            "x" * 1586 + " power balances",
+            "x" * 1593 + " power balance power balance",
+            "Power " + " " * 300 + "balance",
+            "other\n\n## References\n\npower balance",
+            "power\n\nbalance Straße 相量测量 电力系统",
+            "风电POWER BALANCE（电力）power_balance",
+            "power balance2",
+        ]
+        self.e.send(
+            [
+                self.e.record(str(i) * 64, self.e.ver, t) | {"volume": "30", "issue": "1"}
+                for i, t in enumerate(docs, 1)
+            ]
+        )
+
+        def snapshot():
+            rows = []
+            for term in (
+                "power balance",
+                "superpower",
+                "STRASSE",
+                "相量",
+                "power_balance",
+                "风电power",
+                "absent",
+                "power balances",
+                "测量 电力",
+            ):
+                out = self.stats(query=term, limit=8)
+                rows.append({k: v for k, v in out.items() if k not in ("utc", "receipt")})
+            return rows
+
+        ref = snapshot()
+        path = self.e.engine.path
+        paragraph_index.build(path)
+        with patch("powerlit_mcp.catalog.reader.unpack", side_effect=AssertionError):
+            self.assertEqual(snapshot(), ref)
+        self.e.policy.write_text(json.dumps({"grants": {}, "withdrawn": ["3" * 64]}))
+        self.assertEqual(self.stats()["matched"], ref[0]["matched"] - 1)
+        self.e.send([self.e.record("4" * 64, "a" * 64, "changed") | {"volume": "30"}])
+        self.assertEqual(self.stats()["matched"], ref[0]["matched"] - 2)
+        self.e.engine.legacy[("7" * 64, self.e.ver)] = {
+            "meta": {"parts": [1]},
+            "sections": {"Body": [1, 1]},
+            "captions": [],
+        }
+        self.assertEqual(self.stats()["matched"], 0)
+        with contextlib.closing(sqlite3.connect(paragraph_index.location(path))) as db, db:
+            db.execute("UPDATE docs SET body=?", (b"power balance",))
+        self.assertEqual(self.stats()["matched"], 0)
+        paragraph_index.location(path).write_bytes(b"broken")
+        self.assertEqual(self.stats()["matched"], 0)
+
+    def test_index_lifecycle(self):
+        import os
+        from unittest.mock import patch
+
+        from powerlit_mcp.catalog import reader
+        from powerlit_mcp.catalog.util import exclusive
+
+        path = self.e.engine.path
+        target = paragraph_index.location(path)
+        self.e.send([self.e.record(self.e.pid, self.e.ver, "power balance") | {"volume": "30"}])
+        if os.name == "posix":
+            path.chmod(0o640)
+        with exclusive(path.parent / "writer.lock"), self.assertRaises(OSError):
+            paragraph_index.build(path)
+        paragraph_index.build(path)
+        paragraph_index.build(path)
+        if os.name == "posix":
+            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        with contextlib.closing(sqlite3.connect(target)) as db, db:
+            db.execute("UPDATE docs SET body=?", (b"unrelated",))
+        with patch.object(reader, "unpack", wraps=reader.unpack) as unpack:
+            out = self.stats()
+            self.assertEqual((out["matched"], out["readable"], unpack.call_count), (1, 1, 1))
+        paragraph_index.build(path)
+        if os.name == "posix":
+            alias = path.parent / "alias.sqlite"
+            alias.symlink_to(path)
+            with paragraph_index.open_index(alias) as conn:
+                self.assertIsNotNone(conn)
+        with contextlib.closing(sqlite3.connect(target)) as db, db:
+            db.execute("UPDATE format SET version='old'")
+        for corrupt in (False, True):
+            if corrupt:
+                target.write_bytes(b"broken")
+            with patch.object(reader, "unpack", wraps=reader.unpack) as unpack:
+                out = self.stats()
+                self.assertEqual((out["matched"], out["readable"], unpack.call_count), (1, 1, 1))
+        tmp = Path(str(target) + ".building")
+        tmp.write_bytes(b"interrupted")
+        self.e.send([], removed=[self.e.pid])
+        self.assertFalse(target.exists())
+        self.assertFalse(tmp.exists())
+        self.assertEqual(self.stats()["indexed"], 0)
 
     def test_issue_permissions(self):
         packet = {

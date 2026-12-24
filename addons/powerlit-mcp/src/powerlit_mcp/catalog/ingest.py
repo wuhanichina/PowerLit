@@ -16,6 +16,7 @@ from pathlib import Path
 from powerlit_mcp.chunker import terms
 from powerlit_mcp.source import canonical, digest
 
+from .paragraph_index import discard
 from .util import exclusive
 
 HEX = re.compile(r"[a-f0-9]{64}")
@@ -211,6 +212,11 @@ def publish(db, batch, paths):
             and digest(canonical(final)) == batch["root"],
             "root_mismatch",
         )
+        # A dropped document must not survive in the derived text index.
+        # Invalidate before commit so unlink failures cannot leave stale text.
+        database = db.execute("PRAGMA database_list").fetchone()[2]
+        if database:
+            discard(Path(database), drop=bool(batch["drop"]))
         db.execute(
             "update publication set seq=?,head=?,generation=?,updated=? where id=1",
             (batch["seq"], head, uuid.uuid4().hex, time.time()),

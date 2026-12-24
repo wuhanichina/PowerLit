@@ -1,0 +1,116 @@
+{
+  "generation": "5e0528a0e1d84b2b849b9335c7d320db",
+  "query": "power balance",
+  "unit": "ms",
+  "order": [
+    "baseline",
+    "optimized"
+  ],
+  "cases": [
+    {
+      "volume": "40",
+      "counts": {
+        "indexed": 67,
+        "readable": 67,
+        "matched": 22,
+        "missing_volume_or_issue": 3,
+        "missing_volume": 3,
+        "missing_issue_in_volume": 0
+      },
+      "times": [
+        [
+          312.03,
+          302.05,
+          301.72,
+          299.63,
+          298.78,
+          302.12
+        ],
+        [
+          29.99,
+          29.68,
+          29.82,
+          30.21,
+          30.06,
+          33.51
+        ]
+      ],
+      "medians": [
+        301.885,
+        30.025
+      ],
+      "ordered_ids_sha256": "2e513685c402bdb8b289b4afa2167ad2802873ff2f791c61b142e0a9beffc526",
+      "speedup": 10.05
+    },
+    {
+      "volume": "33",
+      "counts": {
+        "indexed": 125,
+        "readable": 125,
+        "matched": 34,
+        "missing_volume_or_issue": 3,
+        "missing_volume": 3,
+        "missing_issue_in_volume": 0
+      },
+      "times": [
+        [
+          479.62,
+          471.65,
+          473.19,
+          497.69,
+          524.5,
+          475.63
+        ],
+        [
+          50.0,
+          42.67,
+          43.63,
+          43.39,
+          47.26,
+          43.75
+        ]
+      ],
+      "medians": [
+        477.625,
+        43.69
+      ],
+      "ordered_ids_sha256": "18c8ef5a8de2356071c8379179926eaa6d9bed059256aa7805502259d181bc6d",
+      "speedup": 10.93
+    },
+    {
+      "volume": "256",
+      "counts": {
+        "indexed": 817,
+        "readable": 816,
+        "matched": 40,
+        "missing_volume_or_issue": 9205,
+        "missing_volume": 1,
+        "missing_issue_in_volume": 817
+      },
+      "times": [
+        [
+          4253.1,
+          4627.71,
+          4574.62,
+          4617.09,
+          4449.83,
+          4172.34
+        ],
+        [
+          209.94,
+          208.86,
+          205.07,
+          203.16,
+          204.16,
+          205.86
+        ]
+      ],
+      "medians": [
+        4512.225,
+        205.465
+      ],
+      "ordered_ids_sha256": "00dbd019580b85b794a1b3536fca941553908a6ac9ac50ff68fc4176d385542d",
+      "speedup": 21.96
+    }
+  ]
+}

@@ -20,6 +20,7 @@ from powerlit_mcp.chunker import spans, terms
 from powerlit_mcp.phrases import search
 from powerlit_mcp.source import Material, canonical, digest
 
+from . import paragraph_index
 from .articles import Articles
 from .collections import collection, metadata
 from .ingest import HEX, unpack
@@ -616,6 +617,10 @@ class Catalog:
         return items
 
     def issue_phrase(self, db, q, policy, deadline):
+        with paragraph_index.open_index(self.path) as index:
+            return self._issue_phrase(db, q, policy, deadline, index)
+
+    def _issue_phrase(self, db, q, policy, deadline, index):
         def check_time():
             need(time.monotonic() < deadline, "statistics_timeout")
 
@@ -638,6 +643,8 @@ class Catalog:
         left = r"(?<![a-z0-9_])" if phrase[0].isascii() and phrase[0].isalnum() else ""
         right = r"(?![a-z0-9_])" if phrase[-1].isascii() and phrase[-1].isalnum() else ""
         pattern = re.compile(left + re.escape(phrase) + right)
+
+        needle = phrase.encode()
 
         def number(s):
             return (s.lstrip("0") or "0") if s.isdecimal() else s.casefold()
@@ -677,23 +684,39 @@ class Catalog:
                 counts["missing_issue_in_volume"] += 1
             if issue and number(item["issue"] or "") != number(issue):
                 continue
-            r = db.execute(f"SELECT {META} FROM papers p WHERE pid=?", (item["pid"],)).fetchone()
+            r = db.execute(
+                f"SELECT {META},p.object FROM papers p WHERE pid=?", (item["pid"],)
+            ).fetchone()
             counts["indexed"] += 1
             m = self.visible(r, "owner", True, policy)
             if not m["capabilities"]["read"]:
                 continue
-            packed = db.execute("SELECT packed FROM papers WHERE pid=?", (r["pid"],)).fetchone()[0]
-            passages = parsed(packed, m, self.legacy.get((r["pid"], r["version"])))
-            seen = False
-            for paragraph in paragraphs(passages):
-                check_time()
-                seen = True
-                if pattern.search(" ".join(paragraph.casefold().split())):
-                    counts["matched"] += 1
-                    if len(examples) < limit:
-                        examples.append(m)
-                    break
+            key = (r["pid"], r["version"])
+            body = (
+                None if key in self.legacy else paragraph_index.lookup(index, r["pid"], r["object"])
+            )
+            if body is None:
+                packed = db.execute(
+                    "SELECT packed FROM papers WHERE pid=?", (r["pid"],)
+                ).fetchone()[0]
+                passages = parsed(packed, m, self.legacy.get(key))
+                seen = matched = False
+                for paragraph in paragraphs(passages):
+                    check_time()
+                    seen = True
+                    if pattern.search(" ".join(paragraph.casefold().split())):
+                        matched = True
+                        break
+            else:
+                seen = bool(body)
+                # LF separates paragraphs. Normalized queries contain no LF.
+                # Only decode candidate documents for exact word-boundary checks.
+                matched = needle in body and pattern.search(body.decode()) is not None
             counts["readable"] += int(seen)
+            if matched:
+                counts["matched"] += 1
+                if len(examples) < limit:
+                    examples.append(m)
         check_time()
         return examples, counts
 

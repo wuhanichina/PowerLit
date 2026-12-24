@@ -81,3 +81,21 @@ powerlit-bylines --snapshot <confirmed-papers.db> --projection <projection.json>
 3. 核对回执和已知卷期样本后，恢复 relay 并刷新工具定义。若需回滚，暂停读写，将发布端和接收端恢复到同一备份代次并切回旧程序，再恢复服务。旧版接收端可继续写十列论文表，但无法接收含卷期的新对象。
 
 旧版客户端若仅列出 fulltext 和 metadata，可用同一个 search 工具，设置 `field=metadata`，查询 `issue:IEEE Transactions on Power Systems|40|2|power balance`。整卷查询用星号代替期号，如 `issue:Renewable Energy|256|*|power balance`。该写法沿用机主全库权限、返回字段及示例数量限制，查询总长不超过 128 个字符。
+
+## 卷期查询加速
+
+在接收端用 `python -m powerlit_mcp.catalog.paragraph_index /path/to/library.sqlite` 生成同目录的 `library.sqlite.paragraphs`，用与读取服务相同的 Python 和代码版本。该文件包含规范化后的可读原文，按主库的访问权限保存。重建使用接收端的 writer.lock，避免与发布并发。临时文件只允许构建用户读写。POSIX 系统在替换前沿用主库属主、属组和最多 0640 的权限。请使用主库文件属主执行重建。
+
+建索引时按原有规则排除参考文献并恢复重叠片段，以换行符隔开段落。检索时先检查权限和论文对象摘要，再按原有词界规则复核候选。旧版章节标注、缺少索引或对象已更新时逐篇回到原文检索。每日同步后可重建以覆盖新增文献，含删除操作的发布会在提交前移除派生索引，此后自动使用原文检索，重建后恢复加速。重建不改动主库。安排在发布结束后重建，遇到写锁时由下一轮定时同步重试。回滚至不支持加速索引的版本前，停写，移除主库真实路径旁的 `library.sqlite.paragraphs` 和中断构建留下的 `library.sqlite.paragraphs.building`，再恢复旧版程序。更改段落解析或规范化规则时应同步更新 FORMAT 并重建索引。
+
+### 2026-12-24 服务器对照测试
+
+同一台服务器、同一份库（代次 `5e0528a0e1d84b2b849b9335c7d320db`，34,773 篇可读原文），基线为 `5aabab9` 的读取逻辑。在隔离目录中交替执行新旧查询，各 6 次，每轮对调先后次序。查询 `power balance`，limit=1。耗时从打开主库至完成卷期统计并关闭连接，不含建索引、网络和网关鉴权。未主动清空系统文件缓存。测试索引为 2,245,468,160 字节（约 2.09 GiB）。
+
+| 期刊与卷期 | 命中 / 可读 | 原流程中位数（ms） | 新流程中位数（ms） | 加速倍数 |
+| --- | ---: | ---: | ---: | ---: |
+| IEEE Transactions on Power Systems 40(2) | 22 / 67 | 301.89 | 30.03 | 10.05 |
+| IEEE Transactions on Power Systems 33(1) | 34 / 125 | 477.63 | 43.69 | 10.93 |
+| Renewable Energy 256 | 40 / 816 | 4512.23 | 205.47 | 21.96 |
+
+另在计时外取消示例截断，比对全部命中记录、顺序及统计字段，三组均相同。原始计时和有序 ID 摘要见 [测试记录](issue-performance.json)。

@@ -17,6 +17,7 @@ from powerlit_mcp.chunker import spans
 from powerlit_mcp.source import Material, canonical, digest, normalize_doi, path_key, relative_key
 from powerlit_mcp.transport import atomic
 
+PROJECTION_SCHEMA = 4
 DB = "literature/metadata/papers.db"
 PRIVATE = re.compile(
     r"(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|(?<![a-z0-9])sk-[a-z0-9_-]{32,}|(?:ahi_|aha_|ahs_|csrf_|github_pat_)[A-Za-z0-9_-]{30,}|file:///(?:users/|[a-z]:/)|[a-z]:[\\/]+(?:users|powerlit)[\\/]|/Users/[^/\s]+/)"
@@ -100,14 +101,18 @@ def _unchanged(old, sig, meta, authors, match):
     return old["sig"] == digest(canonical([meta | {"authors": legacy}, match]))
 
 
-def rows(path):
+def rows(path, *, include_issue=False):
     with contextlib.closing(
         sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     ) as c:
         c.execute("pragma query_only=on")
         c.execute("pragma trusted_schema=off")
+        columns = {r[1] for r in c.execute("pragma table_info(papers)")}
+        extra = ""
+        if include_issue:
+            extra = "," + ",".join(k if k in columns else "NULL" for k in ("volume", "issue"))
         yield from c.execute(
-            "select dedupe_key,title,authors_json,source_title,year,doi,parsed_json_path from papers order by dedupe_key"
+            f"select dedupe_key,title,authors_json,source_title,year,doi,parsed_json_path{extra} from papers order by dedupe_key"
         )
 
 
@@ -180,14 +185,21 @@ def project(library, drive, state):
     need(checksum(db) == base["db_sha256"], "invalid snapshot")
     profile = state / "projection.json"
     previous = json.loads(profile.read_bytes()) if profile.exists() else {}
-    if previous.get("db") == base["db_sha256"] and previous.get("published") == base["changed"]:
+    if (
+        previous.get("schema") == PROJECTION_SCHEMA
+        and previous.get("db") == base["db_sha256"]
+        and previous.get("published") == base["changed"]
+    ):
         return previous
     byname = {path_key(n): n for n in receipt if n.startswith("literature/json/")}
     catalog = {}
     ids = dict(previous.get("ids", {}))
     counters = collections.Counter()
-    entries = list(rows(db))
-    for n, (key, title, authors, journal, year, doi, source) in enumerate(entries, 1):
+    warnings = {"invalid_volume": 0, "invalid_issue": 0, "examples": []}
+    entries = list(rows(db, include_issue=True))
+    for n, (key, title, authors, journal, year, doi, source, volume, issue) in enumerate(
+        entries, 1
+    ):
         doi = normalize_doi(doi)
         pid = ids.setdefault(digest(key.encode()), digest(("doi:" + doi if doi else key).encode()))
         need(pid not in catalog, "ambiguous identifier")
@@ -198,6 +210,15 @@ def project(library, drive, state):
             "year": year if type(year) is int else None,
             "doi": doi,
         }
+        for field, value in (("volume", volume), ("issue", issue)):
+            if value is not None and str(value).strip():
+                label = str(value).strip()
+                if len(label) > 128 or not label.isprintable():
+                    warnings["invalid_" + field] += 1
+                    if len(warnings["examples"]) < 10:
+                        warnings["examples"].append({"field": field, "paper_id": pid})
+                    continue
+                meta[field] = label
         ref = byname["literature/json/" + relative_key(source)] if source else None
         match = receipt[ref][1] if ref else ""
         sig = digest(canonical([meta, match]))
@@ -228,10 +249,12 @@ def project(library, drive, state):
         "newer checkpoint",
     )
     obj = {
+        "schema": PROJECTION_SCHEMA,
         "ids": ids,
         "db": base["db_sha256"],
         "published": base["changed"],
         "counts": dict(counters),
+        "issue_warnings": warnings,
         "catalog": catalog,
     }
     atomic(profile, json.dumps(obj, separators=(",", ":")).encode())
@@ -245,4 +268,5 @@ if __name__ == "__main__":
     for n in ["library", "drive", "state"]:
         ap.add_argument("--" + n, type=Path, required=True)
     a = ap.parse_args()
-    print(project(a.library, a.drive, a.state)["counts"])
+    result = project(a.library, a.drive, a.state)
+    print(result["counts"], result["issue_warnings"])

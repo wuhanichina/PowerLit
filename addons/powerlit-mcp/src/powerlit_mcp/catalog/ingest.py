@@ -69,7 +69,34 @@ def dbopen(root):
     CREATE VIRTUAL TABLE IF NOT EXISTS catalog USING fts5(title,authors,venue,doi,content='');
     CREATE VIRTUAL TABLE IF NOT EXISTS original USING fts5(body,content='');
     """)
+    ensure_issues(db)
     return db
+
+
+def ensure_issues(db):
+    # The ten-column papers table must stay writable by older receivers.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_issues'"
+        ).fetchone():
+            return
+        columns = {r[1] for r in db.execute("pragma table_info(papers)")}
+        db.execute(
+            "CREATE TABLE paper_issues(pid TEXT PRIMARY KEY,venue TEXT,volume TEXT,issue TEXT) WITHOUT ROWID"
+        )
+        fields = "volume,issue" if {"volume", "issue"} <= columns else "NULL,NULL"
+        db.execute(f"INSERT INTO paper_issues SELECT pid,trim(venue),{fields} FROM papers")
+        if fields != "NULL,NULL":
+            for key in ("volume", "issue"):
+                db.execute(f"ALTER TABLE papers DROP COLUMN {key}")
+        db.execute(
+            "CREATE INDEX issue_lookup ON paper_issues(venue COLLATE NOCASE, pid, volume, issue)"
+        )
+        db.execute("""CREATE TRIGGER track_issue AFTER INSERT ON papers BEGIN
+                     INSERT INTO paper_issues(pid,venue) VALUES(new.pid,trim(new.venue)); END""")
+        db.execute("""CREATE TRIGGER forget_issue AFTER DELETE ON papers BEGIN
+                     DELETE FROM paper_issues WHERE pid=old.pid; END""")
 
 
 def current(db):
@@ -103,7 +130,9 @@ def forget(db, pid):
 
 def insert(db, b):
     r = json.loads(b)
-    require(set(r) == FIELDS and HEX.fullmatch(r["paper_id"]), "scope")
+    require(
+        FIELDS <= set(r) <= FIELDS | {"volume", "issue"} and HEX.fullmatch(r["paper_id"]), "scope"
+    )
     pid = r["paper_id"]
     state = r["availability"]
     ver = r["version"]
@@ -111,6 +140,8 @@ def insert(db, b):
     for key, n in (("doi", 512), ("title", 4096), ("authors", 5000), ("source_title", 2048)):
         require(isinstance(r[key], str) and len(r[key]) <= n)
     require(r["year"] is None or type(r["year"]) is int)
+    for key in ("volume", "issue"):
+        require(isinstance(r.get(key, ""), str) and len(r.get(key, "")) <= 128)
     packed = None
     if state == "ready":
         require(HEX.fullmatch(ver))
@@ -121,7 +152,7 @@ def insert(db, b):
     forget(db, pid)
     obj = digest(b)
     rid = db.execute(
-        "INSERT INTO papers VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO papers(pid,version,availability,title,authors,venue,year,doi,object,packed) VALUES(?,?,?,?,?,?,?,?,?,?)",
         (
             pid,
             ver,
@@ -135,6 +166,10 @@ def insert(db, b):
             packed,
         ),
     ).lastrowid
+    db.execute(
+        "UPDATE paper_issues SET volume=?,issue=? WHERE pid=?",
+        (r.get("volume", "").strip(), r.get("issue", "").strip(), pid),
+    )
     db.execute(
         "INSERT INTO catalog(rowid,title,authors,venue,doi) VALUES(?,?,?,?,?)",
         (rid, *meta_fields({**r, "venue": r["source_title"]})),
@@ -248,8 +283,21 @@ def cli():
         description="Read one publication from stdin and write receipts to stdout."
     )
     p.add_argument("--state", required=True, type=Path)
+    p.add_argument(
+        "--migrate-issues",
+        action="store_true",
+        help="Upgrade an existing catalog offline without receiving a batch",
+    )
     args = p.parse_args()
     try:
+        if args.migrate_issues:
+            require((args.state / "library.sqlite").is_file(), "missing catalog")
+            with (
+                exclusive(args.state / "writer.lock"),
+                contextlib.closing(dbopen(args.state)) as db,
+            ):
+                send({"migrated": db.execute("SELECT count(*) FROM paper_issues").fetchone()[0]})
+            return 0
         args.state.mkdir(parents=True, exist_ok=True, mode=0o750)
         main(args.state)
     except (OSError, ValueError, KeyError, sqlite3.Error, TypeError) as exc:

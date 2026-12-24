@@ -48,10 +48,17 @@ DEFS = {
         [],
     ),
     "search": (
-        "Search the owner's complete PowerLit research library. Default fulltext searches the original text across papers, including beyond 8000 characters. Use metadata for titles, authors, journal, year or DOI. Fetch by result id before citing. Search matches may include references.",
+        "Search the owner's complete PowerLit research library. Default fulltext searches the original text across papers, including beyond 8000 characters. Use metadata for titles, authors, journal, year or DOI. Fetch by result id before citing. Search matches may include references. For paper counts use field=issue_phrase with exact journal and volume strings. Supply issue for a single issue or omit it for the whole volume, including records without issue numbers. Counts all readable papers containing the literal phrase in parsed passages, ignoring case and whitespace differences. Limit controls examples only.",
         {
             "query": TERM,
-            "field": {"type": "string", "enum": ["fulltext", "metadata"], "default": "fulltext"},
+            "field": {
+                "type": "string",
+                "enum": ["fulltext", "metadata", "issue_phrase"],
+                "default": "fulltext",
+            },
+            "journal": {"type": "string", "maxLength": 320},
+            "volume": {"type": "string", "maxLength": 128},
+            "issue": {"type": "string", "maxLength": 128},
             "limit": LIMIT,
             "cursor": {
                 "type": "string",
@@ -155,7 +162,14 @@ def verify_reply(raw, anchor=None):
         reason = raw.get("error")
         raise ValueError(
             reason
-            if reason in ("stale", "stale_cursor", "scope_changed", "version_unavailable")
+            if reason
+            in (
+                "stale",
+                "stale_cursor",
+                "scope_changed",
+                "version_unavailable",
+                "statistics_timeout",
+            )
             else "unavailable"
         )
     need(
@@ -344,6 +358,48 @@ def call(name, arguments, query, *, options=Options()):
             **stamp(raw),
         )
     if name == "search":
+        keys = ("journal", "volume", "issue")
+        if a["field"] == "issue_phrase":
+            need(
+                all(a.get(k, "").strip() for k in keys[:2])
+                and ("issue" not in a or a["issue"].strip())
+                and not a.get("cursor")
+            )
+            raw = checked(query, {"tool": "catalog.search", **a})
+            counts = raw.get("counts")
+            need(
+                isinstance(counts, dict)
+                and set(counts)
+                == {
+                    "indexed",
+                    "readable",
+                    "matched",
+                    "missing_volume_or_issue",
+                    "missing_volume",
+                    "missing_issue_in_volume",
+                }
+                and all(type(n) is int and n >= 0 for n in counts.values())
+                and len(raw["items"]) <= a["limit"],
+                "invalid_evidence",
+            )
+            need(
+                0
+                <= len(raw["items"])
+                <= counts["matched"]
+                <= counts["readable"]
+                <= counts["indexed"],
+                "invalid_evidence",
+            )
+            return dict(
+                **stamp(raw),
+                **counts,
+                **{k: a.get(k) for k in (*keys, "query")},
+                matched_fraction=counts["matched"] / counts["readable"]
+                if counts["readable"]
+                else None,
+                results=[metadata(r, options) for r in raw["items"]],
+            )
+        need(not set(keys).intersection(a))
         raw = checked(query, {"tool": "catalog.search", **a})
         need(len(raw["items"]) <= a["limit"], "invalid_evidence")
         results = []

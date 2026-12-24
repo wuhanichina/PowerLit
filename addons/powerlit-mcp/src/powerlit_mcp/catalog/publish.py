@@ -159,12 +159,15 @@ def run(args):
     need(not state.is_relative_to(args.library.resolve()), "state must be separate")
     state.mkdir(parents=True, exist_ok=True)
     with exclusive(state / "publish.lock"):
+        projection = None
         if (state / "pending.json").exists():
             target = {}
         else:
             projection = project(args.library, args.drive, state)
             target = {k: v["object"] for k, v in projection["catalog"].items()}
         output = publish(state, target, args.identity, args.host)
+        if projection is not None:
+            output["issue_warnings"] = projection["issue_warnings"]
         output.update(started=round(begin), elapsed=round(time.time() - begin, 2))
         atomic(state / "last.json", canonical(output))
         print(json.dumps(output), flush=True)

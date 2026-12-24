@@ -66,6 +66,7 @@ def run(root):
         return {
             "ok": True,
             "allow": True,
+            "read": True,
             "mode": "all",
             "principal_role": "owner",
             "scope_rev": "simulation",

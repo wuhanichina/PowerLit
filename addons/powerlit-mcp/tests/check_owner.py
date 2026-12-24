@@ -9,6 +9,7 @@ import check_catalog
 
 from powerlit_mcp.catalog import bylines, prepare
 from powerlit_mcp.catalog import owner as m
+from powerlit_mcp.catalog.reader import Problem
 from powerlit_mcp.catalog.rounds import ReadingRound
 from powerlit_mcp.source import canonical, digest
 
@@ -74,6 +75,185 @@ class TestOwner(unittest.TestCase):
         )
         self.assertNotEqual(s["results"][0]["id"], t["results"][0]["id"])
         self.assertEqual(self.ask("fetch", id=t["results"][0]["id"])["metadata"]["part"], 1)
+
+    def test_issue_phrase(self):
+        def row(n, text):
+            return self.e.record(str(n) * 64, str(n) * 64, text) | {"volume": "30", "issue": "02"}
+
+        self.e.send(
+            [
+                row(2, "POWER  balance power balance"),
+                row(3, "power balance"),
+                row(4, "superpower balances"),
+                row(5, "power balance") | {"issue": "3"},
+                row(6, "") | {"availability": "metadata_only", "version": "", "content": ""},
+            ]
+        )
+        args = {
+            "query": "power balance",
+            "field": "issue_phrase",
+            "journal": "Journal",
+            "volume": "30",
+            "issue": "2",
+            "limit": 1,
+        }
+        out = self.ask("search", **args)
+        self.assertEqual(
+            (out["indexed"], out["readable"], out["matched"], len(out["results"])), (4, 3, 2, 1)
+        )
+        self.assertTrue(self.ask("get_paper", id=out["results"][0]["id"])["readable"])
+        with self.assertRaises(ValueError):
+            self.ask("search", **(args | {"issue": ""}))
+
+    def stats(self, **kw):
+        return self.ask(
+            "search",
+            **(
+                {
+                    "query": "power balance",
+                    "field": "issue_phrase",
+                    "journal": "jOuRnAl",
+                    "volume": "30",
+                }
+                | kw
+            ),
+        )
+
+    def test_issue_boundaries(self):
+        texts = [
+            "x" * 1435 + "superpower balance " + "x" * 200,
+            "x" * 1586 + " power balances",
+            "x" * 1593 + " power balance power balance",
+            "power " + " " * 300 + "balance",
+            "Other" + chr(10) * 2 + "## References" + chr(10) * 2 + "power balance",
+        ]
+        rows = [
+            self.e.record(str(n) * 64, self.e.ver, t) | {"volume": "030"}
+            for n, t in enumerate(texts, 1)
+        ]
+        self.e.send(rows)
+        out = self.stats()
+        self.assertEqual(
+            (out["indexed"], out["missing_issue_in_volume"], out["matched"]), (5, 5, 2)
+        )
+        self.assertEqual({r["paper_id"] for r in out["results"]}, {"3" * 64, "4" * 64})
+        self.assertEqual(out["matched_fraction"], 0.4)
+        # The fixture appends 储能 after the references heading in the last article.
+        self.assertEqual(self.stats(query="储能")["matched"], 4)
+        self.assertEqual(self.stats(query="absent")["matched_fraction"], 0)
+        self.assertIsNone(self.stats(issue="1")["matched_fraction"])
+        self.e.policy.write_text(json.dumps({"grants": {}, "withdrawn": ["3" * 64]}))
+        self.assertEqual(self.stats()["matched"], 1)
+
+    def test_issue_permissions(self):
+        packet = {
+            "tool": "catalog.search",
+            "query": "power balance",
+            "field": "issue_phrase",
+            "journal": "Journal",
+            "volume": "30",
+        }
+        for who in [
+            self.e.student,
+            self.e.owner | {"project": "lab"},
+            self.e.owner | {"operation": "discover", "project": "lab"},
+            self.e.owner
+            | {
+                "operation": "agent",
+                "project": "lab",
+                "agent": "a_" + "a" * 32,
+                "task": "t_" + "1" * 32,
+            },
+        ]:
+            with self.assertRaises(Problem):
+                self.e.call(who | packet)
+        for update in [
+            {"read": False},
+            {"allow": False},
+            {"mode": "subset"},
+            {"filters": {"year": 2020}},
+            {},
+        ]:
+
+            def cb(x, update=update):
+                a = self.e.auth(x)
+                a.pop("read")
+                return a | update if not update else a | {"read": True} | update
+
+            with self.assertRaises(Problem):
+                self.e.call(self.e.owner | packet, cb)
+        self.e.db.execute("DROP TABLE paper_issues")
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            self.e.call(self.e.owner | packet)
+
+    def test_large_journal(self):
+        import time
+        from unittest.mock import patch
+
+        from powerlit_mcp.catalog import reader
+
+        db = self.e.db
+        self.e.send(
+            [
+                self.e.record(
+                    digest(str(n).encode()), self.e.ver, "load " * 10000 + "power balance"
+                )
+                | {"volume": "30", "issue": "1"}
+                for n in range(100)
+            ]
+        )
+        with db:
+            db.executemany(
+                "INSERT INTO papers VALUES(?, '', 'metadata_only', '', '', 'Journal',2025,'','',NULL)",
+                ((f"{n:064x}",) for n in range(30000)),
+            )
+            db.execute(
+                "UPDATE paper_issues SET volume='29',issue='1' WHERE volume IS NULL OR volume=''"
+            )
+        plan = db.execute(
+            "EXPLAIN QUERY PLAN SELECT pid,volume,issue FROM paper_issues WHERE venue=? COLLATE NOCASE ORDER BY pid",
+            ("Journal",),
+        ).fetchall()
+        self.assertTrue(any("COVERING INDEX issue_lookup" in row[3] for row in plan))
+        start = time.monotonic()
+        with patch.object(reader, "unpack", wraps=reader.unpack) as read:
+            out = self.stats(issue="1")
+            self.assertEqual(read.call_count, 100)
+        self.assertEqual(out["matched"], 100)
+        elapsed = time.monotonic() - start
+        print(f"30002 unrelated, 100 readable: {elapsed:.3f}s")
+        self.assertLess(elapsed, 12)
+
+    def test_timeout_does_not_return_partial_counts(self):
+        from unittest.mock import patch
+
+        query = {"volume": "30", "journal": "Journal", "query": "absent"}
+        self.e.send([self.e.record(self.e.pid, self.e.ver, "absent") | {"volume": "30"}])
+        with (
+            patch("powerlit_mcp.catalog.reader.time.monotonic", side_effect=[0, 0, 0, 0, 8]),
+            self.assertRaisesRegex(Problem, "statistics_timeout"),
+        ):
+            self.e.engine.issue_phrase(self.e.db, query, {"withdrawn": [], "grants": {}}, 7)
+
+    def test_example_limit(self):
+        def invalid(packet):
+            reply = self.query(packet)
+            reply["items"] = [{}, {}]
+            reply["counts"].update(indexed=2, readable=2, matched=2)
+            return reply
+
+        with self.assertRaisesRegex(ValueError, "invalid_evidence"):
+            m.call(
+                "search",
+                {
+                    "field": "issue_phrase",
+                    "query": "abc",
+                    "journal": "Journal",
+                    "volume": "30",
+                    "limit": 1,
+                },
+                invalid,
+            )
 
     def test_empty(self):
         self.assertEqual(self.ask("search", query="unusedphrase")["results"], [])

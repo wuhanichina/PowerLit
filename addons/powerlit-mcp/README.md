@@ -1,4 +1,4 @@
-# PowerLit MCP 0.11.0
+# PowerLit MCP 0.12.0
 
 此附加包为 PowerLit 提供只读文献检索、原文定位、项目授权及版本复核。Python 依赖、配置和索引均独立于主程序。安装主程序时不会加载附加包。原文、AI 分析和写作范例分别检索。
 
@@ -121,3 +121,19 @@ $env:POWERLIT_MCP_TOKEN = & .\.venv\Scripts\python.exe -c "import secrets; print
 ```powershell
 & .\.venv\Scripts\python.exe tests\verify_local.py --config $cfg --repeats 10
 ```
+
+### 按卷期统计表达使用篇数
+
+机主全库接口示例（参数仅作演示）
+
+```json
+{"field":"issue_phrase","journal":"IEEE Transactions on Power Systems","volume":"40","issue":"2","query":"power balance","limit":4}
+```
+
+调用 `search` 时填写库内刊名全称。纯数字卷期忽略前导零。逐篇检索可读原文片段，沿用 evidence 的参考文献过滤规则。英文按词界匹配，忽略大小写，连续空白合并为一个空格。中文按连续字符串匹配。每个论文 ID 最多计一次。
+
+- `indexed` 为库内该卷期收录篇数，`readable` 为其中有可检索片段的篇数，`matched` 为命中篇数。使用比例 `matched_fraction` 按 matched / readable 计算，分母为零时不计算。
+- `missing_volume_or_issue` 为全刊卷号或期号缺失的记录数，其中 `missing_volume` 统计全刊缺卷记录，`missing_issue_in_volume` 统计指定卷内无期号记录。省略 issue 时统计整卷，包含无期号记录。库内收录数与出版目录总数可能不同。
+- `limit` 只控制返回的命中示例数。用示例 id 调用 evidence 可查看原文。
+
+升级、超过 500 篇的首次迁移、权限回调及回滚流程见[个人文献库说明](docs/owner-library.md)。

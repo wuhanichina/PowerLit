@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hmac
+import itertools
 import json
 import re
 import secrets
@@ -110,6 +111,18 @@ def parsed(packed, meta, legacy):
             "kind": "original",
             "offset_basis": "content",
         }
+
+
+def paragraphs(parts):
+    """Restore original word boundaries across overlapping windows of a paragraph."""
+    for _, group in itertools.groupby(parts, key=lambda p: p["paragraph"]):
+        chunks = []
+        end = 0
+        for part in group:
+            start, stop = part["char_range"]
+            chunks.append(part["text"][max(0, end - start) :])
+            end = stop
+        yield "".join(chunks)
 
 
 def lookup_article(article, query, area, limit, doi, glossary):
@@ -602,7 +615,90 @@ class Catalog:
             items.append(self.visible(r, a["principal_role"], True, policy))
         return items
 
+    def issue_phrase(self, db, q, policy, deadline):
+        def check_time():
+            need(time.monotonic() < deadline, "statistics_timeout")
+
+        check_time()
+        journal = clean(q.get("journal"), 320)
+        volume = clean(q.get("volume"))
+        issue = clean(q.get("issue", ""))
+        phrase = " ".join(clean(q.get("query")).casefold().split())
+        limit = positive(q.get("limit", 4), 1, 8)
+        need(
+            journal
+            and volume
+            and ("issue" not in q or issue)
+            and len(phrase) >= 2
+            and any(c.isalnum() for c in phrase)
+            and not q.get("cursor")
+        )
+
+        # Keep Chinese substring matching while respecting English word boundaries.
+        left = r"(?<![a-z0-9_])" if phrase[0].isascii() and phrase[0].isalnum() else ""
+        right = r"(?![a-z0-9_])" if phrase[-1].isascii() and phrase[-1].isalnum() else ""
+        pattern = re.compile(left + re.escape(phrase) + right)
+
+        def number(s):
+            return (s.lstrip("0") or "0") if s.isdecimal() else s.casefold()
+
+        need(
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_issues'"
+            ).fetchone(),
+            "unavailable",
+        )
+        counts = {
+            "indexed": 0,
+            "readable": 0,
+            "matched": 0,
+            "missing_volume_or_issue": 0,
+            "missing_volume": 0,
+            "missing_issue_in_volume": 0,
+        }
+        examples = []
+        withdrawn = set(policy["withdrawn"])
+        rows = db.execute(
+            "SELECT pid,volume,issue FROM paper_issues WHERE venue=? COLLATE NOCASE ORDER BY pid",
+            (journal,),
+        )
+        for item in rows:
+            check_time()
+            if item["pid"] in withdrawn:
+                continue
+            if not item["volume"] or not item["issue"]:
+                counts["missing_volume_or_issue"] += 1
+            if not item["volume"]:
+                counts["missing_volume"] += 1
+                continue
+            if number(item["volume"]) != number(volume):
+                continue
+            if not item["issue"]:
+                counts["missing_issue_in_volume"] += 1
+            if issue and number(item["issue"] or "") != number(issue):
+                continue
+            r = db.execute(f"SELECT {META} FROM papers p WHERE pid=?", (item["pid"],)).fetchone()
+            counts["indexed"] += 1
+            m = self.visible(r, "owner", True, policy)
+            if not m["capabilities"]["read"]:
+                continue
+            packed = db.execute("SELECT packed FROM papers WHERE pid=?", (r["pid"],)).fetchone()[0]
+            passages = parsed(packed, m, self.legacy.get((r["pid"], r["version"])))
+            seen = False
+            for paragraph in paragraphs(passages):
+                check_time()
+                seen = True
+                if pattern.search(" ".join(paragraph.casefold().split())):
+                    counts["matched"] += 1
+                    if len(examples) < limit:
+                        examples.append(m)
+                    break
+            counts["readable"] += int(seen)
+        check_time()
+        return examples, counts
+
     def handle(self, q, callback, log):
+        started = time.monotonic()
         who = context(q)
         tool = q["tool"]
         op = who["operation"]
@@ -623,6 +719,9 @@ class Catalog:
             "fetch": {"part"},
             "context": {"part", "radius"},
         }
+        stats = tool == "catalog.search" and q.get("field") == "issue_phrase"
+        if stats:
+            extra[tool].update(("journal", "volume", "issue"))
         need(
             tool in extra
             and set(q) <= common | extra[tool] | ({"paper_id", "version"} if not multi else set())
@@ -646,6 +745,8 @@ class Catalog:
         details = {}
         nxt = ""
         with contextlib.closing(self.open()) as db:
+            if stats:
+                db.execute("PRAGMA busy_timeout=1000")
             db.execute("begin")
             gen, published = db.execute(
                 "SELECT generation,updated FROM publication WHERE id=1"
@@ -657,6 +758,17 @@ class Catalog:
                 items = self.describe_many(
                     db, q.get("papers"), a, self.grants(callback, who, a), policy
                 )
+            elif stats:
+                need(
+                    op in ("select", "catalog")
+                    and a["principal_role"] == "owner"
+                    and a["mode"] == "all"
+                    and not a.get("filters")
+                    and not who["project"]
+                    and a.get("read") is True
+                    and a.get("allow", True) is True
+                )
+                items, details["counts"] = self.issue_phrase(db, q, policy, started + 7)
             elif tool == "catalog.search":
                 first = (db, q, gen, policy, source_rev) if not q.get("cursor") else None
                 scope = self.grants(callback, who, a, first=first)
@@ -751,7 +863,15 @@ class Catalog:
         need(
             all(
                 z.get(k) == a.get(k)
-                for k in ("scope_rev", "mode", "principal_role", "read", "filters", "allowed_parts")
+                for k in (
+                    "scope_rev",
+                    "mode",
+                    "principal_role",
+                    "read",
+                    "filters",
+                    "allowed_parts",
+                    "allow",
+                )
             )
             and self.source()[1] == source_rev
             and (not a["expires_at"] or time.time() < a["expires_at"]),

@@ -10,7 +10,7 @@ from pathlib import Path
 from powerlit_mcp.source import canonical
 from powerlit_mcp.transport import atomic
 
-from .prepare import need, project
+from .prepare import PROJECTION_SCHEMA, need, project
 from .publish import publish
 from .util import destination, exclusive
 
@@ -32,6 +32,7 @@ def cycle(root, drive, state, identity, host):
             last = json.loads(cached.read_bytes())
             if (
                 last.get("ok")
+                and last.get("schema") == PROJECTION_SCHEMA
                 and last.get("drive_checkpoint") == watch.get("db_sha256")
                 and last.get("drive_changed") == watch.get("last_published")
                 and time.time() - last.get("remote_checked", 0) < 3600
@@ -46,9 +47,11 @@ def cycle(root, drive, state, identity, host):
         delta = sum(previous["objects"].get(k) != v for k, v in target.items())
         need(delta <= 500, "review_large_update")
         status = publish(state, target, identity, host)
+        status["schema"] = PROJECTION_SCHEMA
         status["drive_checkpoint"] = projection["db"]
         status["changes"] = delta
         status["counts"] = projection["counts"]
+        status["issue_warnings"] = projection["issue_warnings"]
         status["drive_changed"] = projection["published"]
         if status.get("noop"):
             r = subprocess.run(

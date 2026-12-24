@@ -1,6 +1,6 @@
 # 个人文献库检索与多轮引文复核
 
-PowerLit MCP 0.11 提供六个只读工具和一个可选的按轮次复核组件。已有应用可以借用它们检索全文、定位原文和复核来源。工具本身不发起模型调用，不创建用户，不配置网络服务，不向课题讨论区发布意见。
+PowerLit MCP 0.12 提供六个只读工具和一个可选的按轮次复核组件。已有应用可以借用它们检索全文、定位原文和复核来源。工具本身不发起模型调用，不创建用户，不配置网络服务，不向课题讨论区发布意见。
 
 ## 在本机检查
 
@@ -19,7 +19,7 @@ uv run --locked pytest -q tests/check_owner.py tests/check_catalog.py tests/chec
 | 工具 | 用法 |
 | --- | --- |
 | `library_status` | 返回可读索引代次和发布时间 |
-| `search` | 默认 `field=fulltext` 跨论文检索已解析原文。用 `field=metadata` 查题名、期刊、年份、作者或 DOI，默认每页 4 条，最多 8 条 |
+| `search` | 默认 `field=fulltext` 跨论文检索已解析原文。用 `field=metadata` 查题名、期刊、年份、作者或 DOI，默认每页 4 条，最多 8 条。用 `field=issue_phrase` 按卷期统计原文表达的使用篇数 |
 | `get_paper` | 读取对应版本的题录和原文可用状态 |
 | `evidence` | 从该篇全文中检索原文片段，可指定章节。命中参考文献或图注时还须核对论据是否支持具体主张 |
 | `fetch` | 用命中标识读取完整片段。只有论文标识时取第一个可读片段，未提供原文的条目仅能查题录 |
@@ -69,3 +69,13 @@ powerlit-bylines --snapshot <confirmed-papers.db> --projection <projection.json>
 输入应为已确认的静态题录快照和同一次发布的映射。输出必须是新路径，所在目录应支持硬链接。准备工具在本机校验快照摘要、记录数与版本，输出文献标识、版本、题录摘要和署名，不包含原文或账号。新表核对完成后，由宿主在私有目录中原子切换，禁止将数据文件和清单提交到版本库。
 
 读取时优先使用原题录有效署名。仅当标识、版本和题录摘要都一致时才采用补充信息。可用 `author:` 加作者姓名进行有限查找，补充结果逐篇重新核对当前目录权限。此功能适合定位作者和论文，不用于生成完整的作者成果清单。原始登记持续变化时，应按新的已确认快照重新生成补充表。
+
+## 卷期统计与升级
+
+`search` 使用 `{"field":"issue_phrase","journal":"IEEE Transactions on Power Systems","volume":"40","issue":"2","query":"power balance"}`。省略 issue 统计整卷，含未编期号的记录。指定期号时排除期号为空的记录。刊名按 SQLite NOCASE 比较，英文大小写不敏感。分母只计有可检索段落的论文，`matched_fraction` 为命中比例，无可读论文时为 null。分片按原段落还原后匹配，不跨段。参考文献按已有章节标记排除，未识别标题的参考文献仍可能计入。
+
+使用 Academic Hub 时同步更新 powerlit_owner/gateway.py、powerlit_owner/powerlit_tools.py 和 team/rights.py，再刷新客户端工具定义。宿主使用个人全库身份（owner、mode=all、无项目和过滤条件），仅在已授予全文权限时明确返回 `read: true`，缺少 read 或明确拒绝 allow 时统计请求会被拒绝。统计在 7 秒处理时限内未完成时返回 statistics_timeout，不返回部分计数。可按期分别查询。接入示例见 examples/owner_rounds.py。上线前用实际宿主测试正常查询及拒绝路径。
+
+1. 暂停 relay，确认 pending.json 已处理，停写并备份接收端、发布端状态和原程序。安装新接收端，执行 `powerlit-ingest --state <接收目录> --migrate-issues`。该操作可重复执行，保留十列 papers 表。随后更新读取服务，暂不开放新参数。
+2. 在发布端执行 `python -m powerlit_mcp.catalog.prepare --library <库> --drive <检查点> --state <发布目录>`。首次升级即使主库不变也会重建投影。核对 projection.json 与 ack.json 的论文 ID 和变更对象数，确认主库卷期字段有值。超过 128 个字符或含不可打印字符的卷号、期号单独按缺失处理，其他字段和论文正常发布。投影和发布报告的 issue_warnings 分别列出两类异常数量和前 10 个论文 ID。自动发布仍限制每批 500 篇。大批量迁移期间暂停读取服务，防止写锁造成查询超时。超过 500 篇时核实变更范围后，使用 `powerlit-publish --library <库> --drive <检查点> --state <发布目录> --identity <现有身份文件> --host <接收主机>` 手动发布一次。不要删除 ack 或 pending 文件。
+3. 核对回执和已知卷期样本后，恢复 relay 并刷新工具定义。若需回滚，暂停读写，将发布端和接收端恢复到同一备份代次并切回旧程序，再恢复服务。旧版接收端可继续写十列论文表，但无法接收含卷期的新对象。

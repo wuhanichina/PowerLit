@@ -208,6 +208,80 @@ def current_policy(path):
     return source_snapshot(path.read_bytes())[2]
 
 
+def edition_log(editions):
+    # Bound the line length for the service journal without truncating results.
+    hashes = [digest(canonical(pair)) for pair in editions]
+    if len(hashes) <= 256:
+        return {"editions": hashes}
+    return {
+        "editions": hashes[:256],
+        "editions_total": len(hashes),
+        "editions_sha256": digest(canonical(hashes)),
+    }
+
+
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def issue_number(s):
+    return (s.lstrip("0") or "0") if s.isdecimal() else s.casefold()
+
+
+def issue_matcher(terms, check_time):
+    """Search from left to right, preserving nested and overlapping literal matches."""
+    patterns = {}
+    for term in terms:
+        left = rb"(?<![a-z0-9_])" if term[:1].isalnum() else b""
+        right = rb"(?![a-z0-9_])" if term[-1:].isalnum() else b""
+        patterns[term] = re.compile(left + re.escape(term) + right)
+    # A common literal allows a single native bytes.find traversal. Every
+    # occurrence of each term must have this literal at its fixed offset.
+    words = set.intersection(*(set(t.split()) for t in terms))
+    anchor = next(iter(terms)) if len(terms) == 1 else max(words, key=len, default=b"")
+    if len(terms) == 1 or len(anchor) >= 3:
+        offsets = [(term, term.index(anchor)) for term in terms]
+
+        def anchored(body):
+            hits = set()
+            start = 0
+            steps = 0
+            while len(hits) < len(terms) and (pos := body.find(anchor, start)) >= 0:
+                if steps % 1024 == 0:
+                    check_time()
+                for term, offset in offsets:
+                    if (
+                        pos >= offset
+                        and term not in hits
+                        and patterns[term].match(body, pos - offset)
+                    ):
+                        hits.add(term)
+                start = pos + 1
+                steps += 1
+            return hits
+
+        return anchored
+
+    # A longest literal may have an invalid right boundary while its prefix is valid.
+    alternatives = re.compile(b"|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)))
+    prefixes = {t: [p for p in terms if t.startswith(p)] for t in terms}
+
+    def scan(body):
+        hits = set()
+        start = 0
+        steps = 0
+        while len(hits) < len(terms) and (m := alternatives.search(body, start)):
+            if steps % 1024 == 0:
+                check_time()
+            steps += 1
+            for term in prefixes[m[0]]:
+                if term not in hits and patterns[term].match(body, m.start()):
+                    hits.add(term)
+            start = m.start() + 1
+        return hits
+
+    return scan
+
+
 class Catalog:
     def __init__(self, path, legacy, policy):
         self.path = Path(path)
@@ -617,108 +691,134 @@ class Catalog:
         return items
 
     def issue_phrase(self, db, q, policy, deadline):
-        with paragraph_index.open_index(self.path) as index:
-            return self._issue_phrase(db, q, policy, deadline, index)
+        need(not q.get("cursor"))
+        scope = {k: q[k] for k in ("journal", "volume", "issue") if k in q}
+        rows = self.issue_matrix(db, [scope], [q.get("query")], policy, deadline, q.get("limit", 4))
+        row = rows[0]
+        return row.pop("examples"), row
 
-    def _issue_phrase(self, db, q, policy, deadline, index):
+    def issue_matrix(self, db, scopes, queries, policy, deadline, limit):
         def check_time():
             need(time.monotonic() < deadline, "statistics_timeout")
 
         check_time()
-        journal = clean(q.get("journal"), 320)
-        volume = clean(q.get("volume"))
-        issue = clean(q.get("issue", ""))
-        phrase = " ".join(clean(q.get("query")).casefold().split())
-        limit = positive(q.get("limit", 4), 1, 8)
-        need(
-            journal
-            and volume
-            and ("issue" not in q or issue)
-            and len(phrase) >= 2
-            and any(c.isalnum() for c in phrase)
-            and not q.get("cursor")
-        )
-
-        # Keep Chinese substring matching while respecting English word boundaries.
-        left = r"(?<![a-z0-9_])" if phrase[0].isascii() and phrase[0].isalnum() else ""
-        right = r"(?![a-z0-9_])" if phrase[-1].isascii() and phrase[-1].isalnum() else ""
-        pattern = re.compile(left + re.escape(phrase) + right)
-
-        needle = phrase.encode()
-
-        def number(s):
-            return (s.lstrip("0") or "0") if s.isdecimal() else s.casefold()
-
+        positive(limit, 1, 8)
+        need(type(scopes) is list and 1 <= len(scopes) <= 12)
+        need(type(queries) is list and 1 <= len(queries) <= 16 and len(queries) * len(scopes) <= 96)
+        terms = []
+        for query in queries:
+            phrase = " ".join(clean(query).casefold().split())
+            need(len(phrase) >= 2 and any(c.isalnum() for c in phrase))
+            terms.append(phrase.encode())
+        unique_terms = set(terms)
+        match = issue_matcher(unique_terms, check_time)
+        groups = {}
+        ordered = []
+        for scope in scopes:
+            need(type(scope) is dict and set(scope) <= {"journal", "volume", "issue"})
+            journal = clean(scope.get("journal"), 320)
+            volume = clean(scope.get("volume"))
+            issue = clean(scope.get("issue", ""))
+            need(journal and volume and ("issue" not in scope or issue))
+            # Match SQLite NOCASE exactly: only ASCII letters are folded.
+            venue = journal.translate(ASCII_LOWER)
+            key = (issue_number(volume), issue_number(issue))
+            group = groups.setdefault(venue, {})
+            if key not in group:
+                group[key] = {
+                    "indexed": 0,
+                    "readable": 0,
+                    "missing_volume_or_issue": 0,
+                    "missing_volume": 0,
+                    "missing_issue_in_volume": 0,
+                    "hits": {t: {"matched": 0, "examples": []} for t in terms},
+                }
+            ordered.append(group[key])
         need(
             db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_issues'"
             ).fetchone(),
             "unavailable",
         )
-        counts = {
-            "indexed": 0,
-            "readable": 0,
-            "matched": 0,
-            "missing_volume_or_issue": 0,
-            "missing_volume": 0,
-            "missing_issue_in_volume": 0,
-        }
-        examples = []
         withdrawn = set(policy["withdrawn"])
-        rows = db.execute(
-            "SELECT pid,volume,issue FROM paper_issues WHERE venue=? COLLATE NOCASE ORDER BY pid",
-            (journal,),
-        )
-        for item in rows:
-            check_time()
-            if item["pid"] in withdrawn:
-                continue
-            if not item["volume"] or not item["issue"]:
-                counts["missing_volume_or_issue"] += 1
-            if not item["volume"]:
-                counts["missing_volume"] += 1
-                continue
-            if number(item["volume"]) != number(volume):
-                continue
-            if not item["issue"]:
-                counts["missing_issue_in_volume"] += 1
-            if issue and number(item["issue"] or "") != number(issue):
-                continue
-            r = db.execute(
-                f"SELECT {META},p.object FROM papers p WHERE pid=?", (item["pid"],)
-            ).fetchone()
-            counts["indexed"] += 1
-            m = self.visible(r, "owner", True, policy)
-            if not m["capabilities"]["read"]:
-                continue
-            key = (r["pid"], r["version"])
-            body = (
-                None if key in self.legacy else paragraph_index.lookup(index, r["pid"], r["object"])
-            )
-            if body is None:
-                packed = db.execute(
-                    "SELECT packed FROM papers WHERE pid=?", (r["pid"],)
-                ).fetchone()[0]
-                passages = parsed(packed, m, self.legacy.get(key))
-                seen = matched = False
-                for paragraph in paragraphs(passages):
+        with paragraph_index.open_index(self.path) as index:
+            for journal, group in groups.items():
+                missing = missing_volume = 0
+                missing_issue = {}
+                rows = db.execute(
+                    "SELECT pid,volume,issue FROM paper_issues WHERE venue=? COLLATE NOCASE ORDER BY pid",
+                    (journal,),
+                )
+                for item in rows:
                     check_time()
-                    seen = True
-                    if pattern.search(" ".join(paragraph.casefold().split())):
-                        matched = True
-                        break
-            else:
-                seen = bool(body)
-                # LF separates paragraphs. Normalized queries contain no LF.
-                # Only decode candidate documents for exact word-boundary checks.
-                matched = needle in body and pattern.search(body.decode()) is not None
-            counts["readable"] += int(seen)
-            if matched:
-                counts["matched"] += 1
-                if len(examples) < limit:
-                    examples.append(m)
+                    pid = item["pid"]
+                    if pid in withdrawn:
+                        continue
+                    if not item["volume"] or not item["issue"]:
+                        missing += 1
+                    if not item["volume"]:
+                        missing_volume += 1
+                        continue
+                    volume = issue_number(item["volume"])
+                    issue = issue_number(item["issue"] or "")
+                    if not issue:
+                        missing_issue[volume] = missing_issue.get(volume, 0) + 1
+                    targets = []
+                    if (volume, "") in group:
+                        targets.append(group[volume, ""])
+                    if issue and (volume, issue) in group:
+                        targets.append(group[volume, issue])
+                    if not targets:
+                        continue
+                    for target in targets:
+                        target["indexed"] += 1
+                    r = db.execute(
+                        f"SELECT {META},p.object FROM papers p WHERE pid=?", (pid,)
+                    ).fetchone()
+                    m = self.visible(r, "owner", True, policy)
+                    if not m["capabilities"]["read"]:
+                        continue
+                    key = (pid, r["version"])
+                    body = (
+                        None
+                        if key in self.legacy
+                        else paragraph_index.lookup(index, pid, r["object"])
+                    )
+                    if body is None:
+                        packed = db.execute(
+                            "SELECT packed FROM papers WHERE pid=?", (pid,)
+                        ).fetchone()[0]
+                        passages = parsed(packed, m, self.legacy.get(key))
+                        seen = False
+                        hits = set()
+                        for paragraph in paragraphs(passages):
+                            check_time()
+                            seen = True
+                            hits.update(match(" ".join(paragraph.casefold().split()).encode()))
+                            if len(hits) == len(unique_terms):
+                                break
+                    else:
+                        seen = bool(body)
+                        hits = match(body)
+                    for target in targets:
+                        target["readable"] += int(seen)
+                        for term in hits:
+                            cell = target["hits"][term]
+                            cell["matched"] += 1
+                            if len(cell["examples"]) < limit:
+                                cell["examples"].append(m)
+                for (volume, _), target in group.items():
+                    target.update(
+                        missing_volume_or_issue=missing,
+                        missing_volume=missing_volume,
+                        missing_issue_in_volume=missing_issue.get(volume, 0),
+                    )
         check_time()
-        return examples, counts
+        result = []
+        for target in ordered:
+            counts = {k: v for k, v in target.items() if k != "hits"}
+            result.extend(counts | target["hits"][term] for term in terms)
+        return result
 
     def handle(self, q, callback, log):
         started = time.monotonic()
@@ -742,8 +842,11 @@ class Catalog:
             "fetch": {"part"},
             "context": {"part", "radius"},
         }
-        stats = tool == "catalog.search" and q.get("field") == "issue_phrase"
-        if stats:
+        batch = tool == "catalog.search" and q.get("field") == "issue_batch"
+        stats = batch or (tool == "catalog.search" and q.get("field") == "issue_phrase")
+        if batch:
+            extra[tool] = {"field", "scopes", "queries", "limit"}
+        elif stats:
             extra[tool].update(("journal", "volume", "issue"))
         need(
             tool in extra
@@ -791,7 +894,23 @@ class Catalog:
                     and a.get("read") is True
                     and a.get("allow", True) is True
                 )
-                items, details["counts"] = self.issue_phrase(db, q, policy, started + 7)
+                if batch:
+                    cells = self.issue_matrix(
+                        db,
+                        q.get("scopes"),
+                        q.get("queries"),
+                        policy,
+                        started + 7,
+                        q.get("limit", 1),
+                    )
+                    items = []
+                    for cell in cells:
+                        cell["ids"] = [
+                            m["paper_id"] + "." + m["version"] for m in cell.pop("examples")
+                        ]
+                    details["cells"] = cells
+                else:
+                    items, details["counts"] = self.issue_phrase(db, q, policy, started + 7)
             elif tool == "catalog.search":
                 first = (db, q, gen, policy, source_rev) if not q.get("cursor") else None
                 scope = self.grants(callback, who, a, first=first)
@@ -905,6 +1024,13 @@ class Catalog:
                 gen == c.execute("SELECT generation FROM publication WHERE id=1").fetchone()[0],
                 "stale",
             )
+        editions = [(item["paper_id"], item["version"]) for item in items] if catalog else []
+        if batch:
+            editions = list(
+                dict.fromkeys(
+                    tuple(ref.split(".")) for cell in details["cells"] for ref in cell["ids"]
+                )
+            )
         log(
             {
                 "utc": utc,
@@ -914,14 +1040,10 @@ class Catalog:
                 "who": digest(canonical(who)),
                 "tool": tool,
                 "operation": op,
-                "editions": [
-                    digest(canonical([item["paper_id"], item["version"]])) for item in items
-                ]
-                if catalog
-                else [],
+                **edition_log(editions),
                 "paper_id": pid,
                 "version": ver,
-                "count": len(items),
+                "count": len(editions) if batch else len(items),
                 "parts": [i["part"] for i in items if "part" in i],
                 "sha": [i["text_sha256"] for i in items if "part" in i],
             }

@@ -42,7 +42,7 @@ class TestOwner(unittest.TestCase):
 
     def test_discovery(self):
         ts = m.tools()
-        self.assertEqual(len(ts), 6)
+        self.assertEqual(len(ts), 7)
         self.assertTrue(
             all(
                 t["annotations"]["readOnlyHint"] and not t["annotations"]["openWorldHint"]
@@ -267,6 +267,218 @@ class TestOwner(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertFalse(tmp.exists())
         self.assertEqual(self.stats()["indexed"], 0)
+
+    def test_batch_one_scan(self):
+        from unittest.mock import patch
+
+        from powerlit_mcp.catalog import reader
+
+        texts = [
+            "POWER balance and power balances",
+            "power balances",
+            "x" * 1595 + " power balance",
+            "风电功率预测 Straße",
+            "power\n\nbalance",
+            "## References\n\npower balance",
+        ]
+        self.e.send(
+            [
+                self.e.record(str(i) * 64, self.e.ver, t)
+                | {"volume": "30", "issue": "01" if i < 5 else "2"}
+                for i, t in enumerate(texts, 1)
+            ]
+        )
+        scope = {"journal": "Journal", "volume": "030"}
+        scopes = [
+            scope,
+            scope | {"issue": "1"},
+            scope | {"issue": "01", "journal": "JOURNAL"},
+            scope | {"issue": "9"},
+        ]
+        queries = [
+            "power balance",
+            "power",
+            "POWER  BALANCE",
+            "balance",
+            "风电",
+            "电功率",
+            "功率预测",
+            "strasse",
+            "power balances",
+        ]
+        singles = [
+            [self.ask("search", field="issue_phrase", query=t, limit=8, **sc) for t in queries]
+            for sc in scopes
+        ]
+        for indexed in (False, True):
+            if indexed:
+                paragraph_index.build(self.e.engine.path)
+            with (
+                patch.object(reader, "unpack", wraps=reader.unpack) as unpacks,
+                patch.object(paragraph_index, "lookup", wraps=paragraph_index.lookup) as reads,
+            ):
+                ans = self.ask("issue_stats", queries=queries, scopes=scopes, limit=8)
+                self.assertEqual((reads.call_count, unpacks.call_count), (6, 0 if indexed else 6))
+            for row, expected in zip(ans["matrix"], singles, strict=True):
+                for cell, one in zip(row, expected, strict=True):
+                    self.assertEqual(cell["ids"], [r["id"] for r in one["results"]])
+                    self.assertEqual(
+                        {k: one[k] for k in cell if k != "ids"},
+                        {k: v for k, v in cell.items() if k != "ids"},
+                    )
+        self.assertEqual(ans["matrix"][0][0]["matched"], 2)
+        self.assertEqual(ans["matrix"][0][5]["matched"], 1)
+        self.assertEqual(ans["matrix"][0][1]["matched"], 4)
+
+    def test_multi_matcher_against_literal_search(self):
+        import random
+        import re
+
+        from powerlit_mcp.catalog.reader import issue_matcher
+
+        rng = random.Random(17)
+        for terms in [
+            ("power flow", "optimal power flow", "power", "power flows", "power power"),
+            (
+                "power balance",
+                "balance",
+                "power",
+                "power balances",
+                "功率",
+                "功率预测",
+                "率预",
+                "a.b",
+                "b+",
+            ),
+            ("abab", "abab abab", "abab ababab", "ab abab"),
+            ("风电", "风电 功率", "风电 风电"),
+        ]:
+            matcher = issue_matcher({q.encode() for q in terms}, lambda: None)
+            for _ in range(160):
+                body = "".join(rng.choices((*terms, " ", "_", "x", "。", "\n", "电", "1"), k=12))
+                expected = set()
+                for term in terms:
+                    left = r"(?<![a-z0-9_])" if term[0].isascii() and term[0].isalnum() else ""
+                    right = r"(?![a-z0-9_])" if term[-1].isascii() and term[-1].isalnum() else ""
+                    if re.search(left + re.escape(term) + right, body):
+                        expected.add(term.encode())
+                self.assertEqual(matcher(body.encode()), expected)
+
+    def test_batch_reference_and_log(self):
+        # Expected records written independently of the single-query adapter.
+        from unittest.mock import patch
+
+        def doc(i, journal="J", issue="2"):
+            return self.e.record(str(i) * 64, self.e.ver, "power flow") | {
+                "volume": "1",
+                "source_title": journal,
+                "issue": issue,
+            }
+
+        self.e.send(
+            [doc(1), doc(2, issue=""), doc(3), doc(4, "K"), doc(5), doc(6) | {"volume": ""}]
+        )
+        self.e.policy.write_text(json.dumps({"grants": {}, "withdrawn": ["3" * 64]}))
+        self.e.engine.legacy[("5" * 64, self.e.ver)] = {
+            "meta": {"parts": [1]},
+            "sections": {"Body": [1, 1]},
+            "captions": [],
+        }
+        scope = {"journal": "J", "volume": "1"}
+        packet = self.e.owner | {
+            "tool": "catalog.search",
+            "field": "issue_batch",
+            "queries": ["power", "flow"],
+            "scopes": [scope, scope | {"issue": "2"}, scope | {"journal": "K"}],
+            "limit": 8,
+        }
+        for state in ("missing", "ready", "corrupt"):
+            if state == "ready":
+                paragraph_index.build(self.e.engine.path)
+            if state == "corrupt":
+                paragraph_index.location(self.e.engine.path).write_bytes(b"broken")
+            events = []
+            cells = json.loads(self.e.engine.handle(packet, self.e.auth, events.append))["cells"]
+            self.assertEqual(events[0]["count"], 3)
+            self.assertEqual(len(set(events[0]["editions"])), 3)
+            for i, (count, missing, no_vol, no_issue, ids) in enumerate(
+                [(3, 2, 1, 1, "12"), (2, 2, 1, 1, "1"), (1, 0, 0, 0, "4")]
+            ):
+                expected = {
+                    "indexed": count,
+                    "readable": count,
+                    "matched": len(ids),
+                    "missing_volume_or_issue": missing,
+                    "missing_volume": no_vol,
+                    "missing_issue_in_volume": no_issue,
+                    "ids": [ch * 64 + "." + self.e.ver for ch in ids],
+                }
+                self.assertEqual(cells[2 * i : 2 * i + 2], [expected, expected])
+        events = []
+        ticks = [0]
+
+        def clock():
+            return ticks[0]
+
+        def expire(*args):
+            ticks[0] = 9
+            return b"nonmatching"
+
+        with (
+            patch("powerlit_mcp.catalog.reader.time.monotonic", clock),
+            patch.object(paragraph_index, "lookup", expire),
+            self.assertRaisesRegex(Problem, "statistics_timeout"),
+        ):
+            self.e.engine.handle(packet, self.e.auth, events.append)
+        self.assertFalse(events)
+
+    def test_max_batch_log(self):
+        from powerlit_mcp.catalog.reader import edition_log
+
+        pairs = [(f"{i:064x}", self.e.ver) for i in range(768)]
+        event = edition_log(pairs)
+        self.assertEqual(event["editions_total"], 768)
+        self.assertLess(len(canonical(event)), 20000)
+        self.assertEqual(
+            event["editions_sha256"], digest(canonical([digest(canonical(pair)) for pair in pairs]))
+        )
+
+    def test_compact_matrix(self):
+        q = "issues:IEEE Transactions on Power Systems|40/2,33/1;Renewable Energy|256::power balance;power flow;optimal power flow"
+        out = self.ask("search", field="metadata", query=q)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["field"], "issue_batch")
+        self.assertEqual(out["scopes"][1]["issue"], "1")
+        self.assertNotIn("issue", out["scopes"][2])
+        self.assertEqual(out["queries"], ["power balance", "power flow", "optimal power flow"])
+        for invalid in ("issues:J|1/::power", "issues:J::power", "issues:J|2::power;"):
+            with self.assertRaises(ValueError):
+                self.ask("search", field="metadata", query=invalid)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_batch_validation(self):
+        scope = {"journal": "Demo", "volume": "1"}
+        valid = {"queries": ["energy"], "scopes": [scope]}
+        for change in (
+            {"queries": []},
+            {"queries": ["x"]},
+            {"scopes": [scope | {"project": "p"}]},
+            {"scopes": [scope] * 12, "queries": ["flow"] * 9},
+            {"limit": True},
+            {"cursor": "bogus"},
+            {"scopes": [scope | {"issue": ""}]},
+        ):
+            with self.assertRaises(ValueError):
+                self.ask("issue_stats", **(valid | change))
+        self.assertFalse(self.calls)
+        packet = {"tool": "catalog.search", "field": "issue_batch", **valid}
+        for who in [self.e.student, self.e.owner | {"project": "lab"}]:
+            with self.assertRaises(Problem):
+                self.e.call(who | packet)
+        with self.assertRaises(Problem):
+            self.e.call(self.e.owner | packet | {"query": "abc"})
+        with self.assertRaises(Problem):
+            self.e.call(self.e.owner | packet, lambda x: self.e.auth(x) | {"read": False})
 
     def test_issue_permissions(self):
         packet = {

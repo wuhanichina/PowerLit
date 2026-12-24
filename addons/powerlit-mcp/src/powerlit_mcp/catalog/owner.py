@@ -41,7 +41,25 @@ TERM = {
 }
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 8, "default": 4}
 SCOPE = "powerlit:read"
+ISSUE_SCOPE = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["journal", "volume"],
+    "properties": {
+        key: {"type": "string", "minLength": 1, "maxLength": n}
+        for key, n in (("journal", 320), ("volume", 128), ("issue", 128))
+    },
+}
 DEFS = {
+    "issue_stats": (
+        "Count each literal phrase across each journal volume or issue in one library snapshot. Omit issue for a whole volume. Max 96 combinations. Split scopes into smaller batches on statistics_timeout (7 seconds). Matrix rows follow scopes, columns follow queries. Each cell includes example paper ids for evidence.",
+        {
+            "scopes": {"type": "array", "items": ISSUE_SCOPE, "minItems": 1, "maxItems": 12},
+            "queries": {"type": "array", "items": TERM, "minItems": 1, "maxItems": 16},
+            "limit": {**LIMIT, "default": 1},
+        },
+        ["scopes", "queries"],
+    ),
     "library_status": (
         "Get the current generation and publication timestamp of the authorized library.",
         {},
@@ -97,7 +115,7 @@ DEFS = {
 
 
 def tools():
-    """Return fresh, JSON-serializable descriptions for the six read-only calls."""
+    """Return fresh, JSON-serializable descriptions for the read-only calls."""
     return [
         {
             "name": name,
@@ -135,7 +153,25 @@ def args_for(name, args):
         if k not in args and "default" not in spec:
             continue
         v = args.get(k, spec.get("default"))
-        if spec["type"] == "integer":
+        if spec["type"] == "array":
+            need(type(v) is list and spec["minItems"] <= len(v) <= spec["maxItems"])
+            if k == "queries":
+                v = [args_for("search", {"query": q})["query"] for q in v]
+            else:
+                for scope in v:
+                    need(
+                        type(scope) is dict
+                        and {"journal", "volume"} <= set(scope) <= set(ISSUE_SCOPE["properties"])
+                    )
+                    for key, value in scope.items():
+                        need(
+                            type(value) is str
+                            and value.isprintable()
+                            and value.strip()
+                            and len(value) <= ISSUE_SCOPE["properties"][key]["maxLength"]
+                        )
+                v = [{key: value.strip() for key, value in scope.items()} for scope in v]
+        elif spec["type"] == "integer":
             need(type(v) is int and spec["minimum"] <= v <= spec["maximum"])
         else:
             need(type(v) is str and v.isprintable() and len(v) <= spec.get("maxLength", 200))
@@ -368,6 +404,76 @@ def call(name, arguments, query, *, options=Options()):
     """Run a single read through the trusted host's scoped query(packet) callback."""
 
     a = args_for(name, arguments)
+    # Clients with a cached search schema can submit one compact matrix.
+    if (
+        name == "search"
+        and a["field"] == "metadata"
+        and a["query"].startswith("issues:")
+        and "::" in a["query"]
+    ):
+        need(set(a) <= {"query", "field", "limit"})
+        ranges, phrases = a["query"][7:].split("::", 1)
+        scopes = []
+        for group in ranges.split(";"):
+            journal, sep, volumes = group.partition("|")
+            need(sep and "|" not in volumes)
+            for spec in volumes.split(","):
+                volume, slash, issue = spec.partition("/")
+                scope = {"journal": journal, "volume": volume}
+                if slash:
+                    scope["issue"] = issue
+                scopes.append(scope)
+        name = "issue_stats"
+        a = args_for(
+            name,
+            {"scopes": scopes, "queries": phrases.split(";"), "limit": arguments.get("limit", 1)},
+        )
+    if name == "issue_stats":
+        width = len(a["queries"])
+        total = width * len(a["scopes"])
+        need(total <= 96)
+        raw = checked(query, {"tool": "catalog.search", "field": "issue_batch", **a})
+        cells = raw.get("cells")
+        need(type(cells) is list and len(cells) == total and not raw["items"], "invalid_evidence")
+        counts = {
+            "indexed",
+            "readable",
+            "matched",
+            "missing_volume_or_issue",
+            "missing_volume",
+            "missing_issue_in_volume",
+        }
+        result = []
+        for cell in cells:
+            need(
+                type(cell) is dict
+                and set(cell) == counts | {"ids"}
+                and all(type(cell[k]) is int and cell[k] >= 0 for k in counts),
+                "invalid_evidence",
+            )
+            ids = cell["ids"]
+            need(
+                type(ids) is list
+                and len(ids) == min(a["limit"], cell["matched"])
+                and all(type(ref) is str and re.fullmatch(HEX + r"[.]" + HEX, ref) for ref in ids)
+                and len(set(ids)) == len(ids)
+                and cell["matched"] <= cell["readable"] <= cell["indexed"],
+                "invalid_evidence",
+            )
+            result.append(
+                {
+                    **cell,
+                    "matched_fraction": cell["matched"] / cell["readable"]
+                    if cell["readable"]
+                    else None,
+                }
+            )
+        return dict(
+            **stamp(raw),
+            scopes=a["scopes"],
+            queries=a["queries"],
+            matrix=[result[i : i + width] for i in range(0, total, width)],
+        )
     if name == "library_status":
         raw = checked(
             query, {"tool": "catalog.search", "field": "metadata", "query": "", "limit": 1}

@@ -79,3 +79,5 @@ powerlit-bylines --snapshot <confirmed-papers.db> --projection <projection.json>
 1. 暂停 relay，确认 pending.json 已处理，停写并备份接收端、发布端状态和原程序。安装新接收端，执行 `powerlit-ingest --state <接收目录> --migrate-issues`。该操作可重复执行，保留十列 papers 表。随后更新读取服务，暂不开放新参数。
 2. 在发布端执行 `python -m powerlit_mcp.catalog.prepare --library <库> --drive <检查点> --state <发布目录>`。首次升级即使主库不变也会重建投影。核对 projection.json 与 ack.json 的论文 ID 和变更对象数，确认主库卷期字段有值。超过 128 个字符或含不可打印字符的卷号、期号单独按缺失处理，其他字段和论文正常发布。投影和发布报告的 issue_warnings 分别列出两类异常数量和前 10 个论文 ID。自动发布仍限制每批 500 篇。大批量迁移期间暂停读取服务，防止写锁造成查询超时。超过 500 篇时核实变更范围后，使用 `powerlit-publish --library <库> --drive <检查点> --state <发布目录> --identity <现有身份文件> --host <接收主机>` 手动发布一次。不要删除 ack 或 pending 文件。
 3. 核对回执和已知卷期样本后，恢复 relay 并刷新工具定义。若需回滚，暂停读写，将发布端和接收端恢复到同一备份代次并切回旧程序，再恢复服务。旧版接收端可继续写十列论文表，但无法接收含卷期的新对象。
+
+旧版客户端若仅列出 fulltext 和 metadata，可用同一个 search 工具，设置 `field=metadata`，查询 `issue:IEEE Transactions on Power Systems|40|2|power balance`。整卷查询用星号代替期号，如 `issue:Renewable Energy|256|*|power balance`。该写法沿用机主全库权限、返回字段及示例数量限制，查询总长不超过 128 个字符。

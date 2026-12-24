@@ -149,6 +149,28 @@ def args_for(name, args):
             if "enum" in spec:
                 need(v in spec["enum"])
         clean[k] = v
+    # Older clients cache the original search schema. Keep the same validated
+    # issue query and owner-only authorization for the compact metadata syntax.
+    if (
+        name == "search"
+        and clean["field"] == "metadata"
+        and clean["query"].startswith("issue:")
+        and "|" in clean["query"]
+    ):
+        need(not set(clean).intersection({"journal", "volume", "issue", "cursor"}))
+        parts = [part.strip() for part in clean["query"][6:].split("|", 3)]
+        need(len(parts) == 4 and all(parts))
+        journal, volume, issue, phrase = parts
+        expanded = {
+            "field": "issue_phrase",
+            "query": phrase,
+            "journal": journal,
+            "volume": volume,
+            "limit": clean["limit"],
+        }
+        if issue != "*":
+            expanded["issue"] = issue
+        return args_for(name, expanded)
     return clean
 
 

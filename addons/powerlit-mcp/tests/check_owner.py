@@ -76,6 +76,26 @@ class TestOwner(unittest.TestCase):
         self.assertNotEqual(s["results"][0]["id"], t["results"][0]["id"])
         self.assertEqual(self.ask("fetch", id=t["results"][0]["id"])["metadata"]["part"], 1)
 
+    def test_compact_issue_query(self):
+        def parse(query, **extra):
+            return m.args_for("search", {"field": "metadata", "query": query, "limit": 1, **extra})
+
+        expected = {
+            "field": "issue_phrase",
+            "query": "power balance",
+            "limit": 1,
+            "volume": "40",
+            "journal": "Demo",
+        }
+        self.assertEqual(parse("issue:Demo|40|2|power balance"), expected | {"issue": "2"})
+        self.assertEqual(parse("issue:Demo|40|*|power balance"), expected)
+        self.assertEqual(parse("issue: normal title")["field"], "metadata")
+        for term in ["issue:Demo|40||power balance", "issue:Demo|40|2|a", "issue:Demo|40|2"]:
+            with self.assertRaises(ValueError):
+                parse(term)
+        with self.assertRaises(ValueError):
+            parse("issue:Demo|40|2|power balance", journal="Other")
+
     def test_issue_phrase(self):
         def row(n, text):
             return self.e.record(str(n) * 64, str(n) * 64, text) | {"volume": "30", "issue": "02"}

@@ -94,7 +94,7 @@ def reserve_repair(milestone, issue, candidate, limit):
     raise ValueError("STOP: repair budget exhausted. Return evidence to 00.")
 
 
-def review(milestone, host, developers, candidate, target, material):
+def review(milestone, host, developers, candidate, target, material, retry_uid=None):
     """One neutral, independent review per integration candidate, after 02's initial verdict."""
     if os.getenv("STUDIO_DISCUSSION_ACTIVE") or os.getenv("CI") or os.getenv("GITHUB_ACTIONS"):
         raise ValueError("Only local 00 may request an independent review.")
@@ -124,7 +124,7 @@ def review(milestone, host, developers, candidate, target, material):
         raise ValueError("PENDING: reviewer selection changed.")
     check_refs(target, candidate, (base, tip))
     result, ok = discuss.exchange(box, host, peers, question, base, question,
-                                  topic=f"milestone-review/{milestone}/{tip}")
+                                  topic=f"milestone-review/{milestone}/{tip}", retry_uid=retry_uid)
     uid = result.partition(" ")[0].partition("\n")[0]
     if not re.fullmatch("[0-9a-f]{24}", uid):
         raise ValueError("PENDING: invalid review ID.")
@@ -162,6 +162,7 @@ def main():
         else:
             cmd.add_argument("milestone")
         if action == "review":
+            cmd.add_argument("--retry-unavailable", metavar="ID", help="Only after explicit owner approval")
             cmd.add_argument("--host", required=True, choices=discuss.PEERS)
             cmd.add_argument("--developers", required=True, nargs="+", choices=discuss.PEERS)
         if action == "repair":
@@ -183,7 +184,7 @@ def main():
     elif args.action == "repair":
         reserve_repair(args.milestone, args.issue, args.candidate, args.limit)
     else:
-        review(args.milestone, args.host, args.developers, args.candidate, args.target, sys.stdin.read())
+        review(args.milestone, args.host, args.developers, args.candidate, args.target, sys.stdin.read(), args.retry_unavailable)
 
 
 if __name__ == "__main__":

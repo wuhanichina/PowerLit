@@ -126,16 +126,71 @@ def confirm(sender, trigger, question, *, role=None, invite=None):
     return peers
 
 
+# Local Gemini adapter: budget includes identity checks, startup and shutdown.
+GEMINI_TIMEOUT = 1200
+PHASES = {"preflight", "spawn", "init", "sent", "stream", "result", "end",
+          "startup_timeout", "first_text_timeout", "idle_timeout", "total_timeout"}
+REASONS = {"preflight_failed", "init_failed", "session_error", "result_invalid",
+           "provider_failed", "outer_timeout", "interrupted", "paused",
+           "startup_timeout", "first_text_timeout", "idle_timeout", "total_timeout"}
+
+
+def timings(data):
+    phases = data.get("phases")
+    if not isinstance(phases, dict):
+        return {}
+    return {k: v for k, v in phases.items()
+            if k in PHASES and type(v) in (int, float) and 0 <= v <= GEMINI_TIMEOUT}
+
+
+class ProviderFailure(RuntimeError):
+    def __init__(self, data):
+        reason = data.get("reason")
+        self.reason = reason if isinstance(reason, str) and reason in REASONS else "provider_failed"
+        self.phases = timings(data)
+        super().__init__(self.reason)
+
+
+def recover(box, thread, uid, sender, peers, baseline, question, topic, number):
+    # A terminal failure can be manually retried once. Never reopen active sends.
+    if len(peers) != 1 or not topic or (box / "paused").exists() or any(
+            os.getenv(k) for k in ("STUDIO_DISCUSSION_ACTIVE", "CI", "GITHUB_ACTIONS")):
+        raise ValueError("Recovery requires one local 00 peer and an active topic.")
+    peer = peers[0]
+    stamp = thread / (peer + ".json")
+    if (not (thread / "done").is_file() or (thread / (peer + ".md")).exists()
+            or not stamp.is_file() or stamp.resolve() != stamp.absolute()):
+        raise ValueError("Missing, active or answered request. Nothing sent.")
+    record = json.loads(stamp.read_text("utf8"))
+    if record.get("status") != "unavailable" or record.get("target") != peer:
+        raise ValueError("Only a terminal unavailable receipt can be recovered.")
+    expected = f"{sender} → {peer} · {topic} · {number}\n{baseline}\n\n{question}\n"
+    if (thread / "question.md").read_text("utf8") != expected:
+        raise ValueError("Stored question differs. Nothing sent.")
+    slot = thread / "manual-1"
+    slot.mkdir()
+    publish(slot / "original.json", json.dumps(record, ensure_ascii=False))
+    if not (thread / "done").is_file() or (thread / (peer + ".md")).exists() or json.loads(
+            stamp.read_text("utf8")) != record:
+        raise ValueError("Request changed during recovery. Nothing sent.")
+    (thread / "done").unlink()
+
+
 def call(client, peer, prompt):
     """Machine-specific transport. No executable or file name comes from a message."""
     env = dict(os.environ, STUDIO_DISCUSSION_ACTIVE="1", PYTHONUTF8="1")
     p = subprocess.run([sys.executable, "-I", "-B", str(client), peer],
                        input=prompt, encoding="utf8", env=env, cwd=client.parent,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       timeout=360, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                       timeout=GEMINI_TIMEOUT if peer == "antigravity" else 360, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        data = json.loads(p.stdout or "{}")
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
     if p.returncode:
-        raise RuntimeError("provider unavailable")
-    data = json.loads(p.stdout)
+        raise ProviderFailure(data)
     if data.get("peer") != peer or not isinstance(data.get("answer"), str) or not data["answer"].strip():
         raise ValueError("invalid response")
     return data
@@ -170,10 +225,13 @@ def reserve(box, topic, number, uid):
             raise ValueError("Round already used. Check --recent.")
 
 
-def exchange(box, sender, peers, question, baseline, prompt, run=call, *, topic=None, number=1):
+def exchange(box, sender, peers, question, baseline, prompt, run=call, *, topic=None, number=1, retry_uid=None):
+    import time
     # One ID per question; small group, one reply per invitee. Never forward a peer's reply.
     signature = json.dumps([baseline, sender, peers, prompt], ensure_ascii=False).encode()
     uid = hashlib.sha256(signature).hexdigest()[:24]
+    if retry_uid is not None and (uid != retry_uid or len(peers) != 1 or not topic):
+        raise ValueError("Recovery must match the original ID, version, peer and prompt.")
     if topic:
         if (box / "paused").exists():
             raise ValueError("Autonomous discussion paused.")
@@ -181,18 +239,23 @@ def exchange(box, sender, peers, question, baseline, prompt, run=call, *, topic=
     thread = box / "rounds" / uid
     if not thread.resolve().is_relative_to(box.resolve()):
         raise ValueError("invalid local destination")
-    try:
-        thread.mkdir(parents=True)
-    except FileExistsError:
-        return read(box, uid)
-    label = f" · {topic} · {number}" if topic else ""
-    publish(thread / "question.md", f"{sender} → {', '.join(peers)}{label}\n{baseline}\n\n{question}\n")
+    if retry_uid is not None:
+        recover(box, thread, uid, sender, peers, baseline, question, topic, number)
+    else:
+        try:
+            thread.mkdir(parents=True)
+        except FileExistsError:
+            return read(box, uid)
+        label = f" · {topic} · {number}" if topic else ""
+        publish(thread / "question.md", f"{sender} → {', '.join(peers)}{label}\n{baseline}\n\n{question}\n")
     for peer in peers:
+        started = time.monotonic()
         record = {"target": peer, "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         try:
             if topic and (box / "paused").exists():
                 raise RuntimeError("paused")
             data = run(box / "provider.py", peer, prompt)
+            record["phases"] = timings(data)
             body = data["answer"].strip().replace("\r\n", "\n").replace("\r", "\n")
             record.update(status="ok", model=data.get("model"), sha256=hashlib.sha256(body.encode()).hexdigest())
             for field in ("requested_effort", "model_source"):
@@ -201,8 +264,22 @@ def exchange(box, sender, peers, question, baseline, prompt, run=call, *, topic=
             if data.get("warning"):
                 record["warning"] = True
             publish(thread / (peer + ".md"), body)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            record.update(status="unavailable")
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, ProviderFailure):
+                reason = exc.reason
+                record["phases"] = exc.phases
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                reason = "outer_timeout"
+            elif isinstance(exc, ValueError):
+                reason = "result_invalid"
+            elif (box / "paused").exists():
+                reason = "paused"
+            else:
+                reason = "provider_failed"
+            record.update(status="unavailable", reason=reason)
+        record["seconds"] = round(time.monotonic() - started, 3)
+        if retry_uid:
+            record["recovery"] = "manual-1"
         publish(thread / (peer + ".json"), json.dumps(record, ensure_ascii=False))
     publish(thread / "done", "complete")
     return read(box, uid)
@@ -224,6 +301,8 @@ def read(box, uid):
             continue
         receipt = json.loads(stamp.read_text("utf8"))
         if receipt["status"] != "ok":
+            if receipt.get("reason") in REASONS:
+                lines.append(f"{peer} {receipt['reason']} · {receipt.get('seconds', '?')} s")
             lines.append(peer + " · 未取得有效回信，不自动重试。")
             ok = False
             continue
@@ -245,6 +324,7 @@ def main():
     p.add_argument("--invite", help="Local 00 only: comma-separated peer names")
     p.add_argument("--topic", help="Stable decision name shared by both rounds")
     p.add_argument("--follow-up", action="store_true")
+    p.add_argument("--retry-unavailable", metavar="ID", help="One explicitly authorized retry for an unchanged failed request")
     action = p.add_mutually_exclusive_group()
     action.add_argument("--status", action="store_true")
     action.add_argument("--pause", action="store_true")
@@ -253,6 +333,8 @@ def main():
     action.add_argument("--show")
     action.add_argument("--recent", action="store_true")
     args = p.parse_args()
+    if args.retry_unavailable is not None and not (args.role == "00" and args.send and args.invite and args.topic):
+        p.error("Recovery requires --role 00, --invite, --topic and --send.")
     box = location()
     if args.status:
         client = prepare(box, args.role)
@@ -293,7 +375,7 @@ def main():
         if not configured(client, peers):
             p.error("Check the local provider and enabled peers. Nothing sent.")
         result, ok = exchange(box, args.sender, peers, question, baseline, prompt,
-                              topic=topic, number=2 if args.follow_up else 1)
+                              topic=topic, number=2 if args.follow_up else 1, retry_uid=args.retry_unavailable)
     print(result)
     if not ok:
         raise SystemExit(2)

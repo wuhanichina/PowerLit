@@ -1,5 +1,7 @@
 # PowerLit
 
+**[PowerLit 设计纲领](VISION.md)** 持续记录项目的总体构想、关键设计取舍和有待研究实践检验的问题。维护方式见[Software-template-lite 2026.12.27](https://github.com/wuhanichina/Software-template-lite/commit/fa79a5db25a62adcb7be5ba2c7704b972002f3b1)。
+
 可选附加功能 [PowerLit MCP](addons/powerlit-mcp/README.md) 支持在本机通过命令行或 MCP 客户端检索解析原文、核对出处、查看 AI 分析与选编写作范例。附加包独立安装，使用独立索引。原有 PowerLit 的安装和运行方式保持不变。
 
 > 面向电力系统研究的本地优先文献库工具，用来把论文检索、元数据归档、PDF 入库、全文解析、AI 笔记和分析结果放进一套可维护的研究工作流。

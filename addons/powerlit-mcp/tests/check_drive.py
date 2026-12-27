@@ -15,13 +15,15 @@ from powerlit_mcp.catalog import inventory
 
 class InventoryLaunch(unittest.TestCase):
     def test_silent_query(self):
-        with patch.object(inventory.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True):
-            with patch.object(inventory.subprocess, "run") as run:
-                run.return_value.returncode = 0
-                run.return_value.stdout = "[]"
-                self.assertEqual(inventory.call_json("rclone", ["backend", "query"]), [])
-                self.assertEqual(run.call_args.kwargs["creationflags"], 0x08000000)
-                self.assertEqual(run.call_args.kwargs["stdin"], inventory.subprocess.DEVNULL)
+        with (
+            patch.object(inventory.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True),
+            patch.object(inventory.subprocess, "run") as run,
+        ):
+            run.return_value.returncode = 0
+            run.return_value.stdout = "[]"
+            self.assertEqual(inventory.call_json("rclone", ["backend", "query"]), [])
+            self.assertEqual(run.call_args.kwargs["creationflags"], 0x08000000)
+            self.assertEqual(run.call_args.kwargs["stdin"], inventory.subprocess.DEVNULL)
 
 
 class Cloud:

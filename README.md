@@ -498,3 +498,7 @@ POWERLIT_CAS_MAX_QUARTILE=2
 ## License
 
 MIT License. See `LICENSE`.
+
+## 里程碑交付检查
+
+里程碑检查机制选择性同步自 [Software-template-lite 2026.12.27](https://github.com/wuhanichina/Software-template-lite/commit/0d5b544b853ffc9016e9de27b3194ccac79be1e1)。 [本项目执行方式](docs/milestone.md)沿用现有分工，新任务默认启用，已冻结的任务按原约定完成。

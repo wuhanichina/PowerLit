@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..source import path_key
-from .inventory import drive_inventory, local_inventory
+from .inventory import drive_inventory, local_inventory, query_rows, run_drive
 from .util import exclusive
 
 DB = "literature/metadata/papers.db"
@@ -158,26 +158,33 @@ class Drive:
         self.raw = p["remote_display"].split(":")[0] + ":"
 
     def run(self, *args, timeout=240):
-        r = subprocess.run(
-            [self.exe, *args, "--retries", "1", "--low-level-retries", "2", "--tpslimit", "6"],
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        return run_drive(
+            self.exe,
+            [*args, "--retries", "1", "--low-level-retries", "2", "--tpslimit", "6"],
+            timeout,
         )
-        if r.returncode:
-            raise RuntimeError(
-                "drive_auth" if b"invalid_grant" in r.stderr else "drive_" + args[0] + "_error"
-            )
-        return r.stdout
 
     def full(self):
-        return drive_inventory(self.exe, self.raw, self.root)
+        # This publisher only operates on an existing, nonempty library. Verify
+        # the folder chain by name independently of the batched inventory.
+        parent = self.parent(DB)
+        require(parent, "drive_root_unavailable")
+        rows = drive_inventory(self.exe, self.raw, self.root)
+        for path in ("literature", "literature/metadata"):
+            matches = [r for r in rows if r["path"] == path]
+            require(
+                len(matches) == 1
+                and matches[0]["directory"]
+                and matches[0]["id"] == self.dirs[path]
+                and not matches[0].get("reason"),
+                "drive_root_mismatch",
+            )
+        return rows
 
     def find(self, parent, name):
         require(re.fullmatch("[A-Za-z0-9_-]+", parent), "bad_parent")
         escaped = name.replace("\\", "\\\\").replace("'", "\\'")
-        found = json.loads(
+        found = query_rows(
             self.run(
                 "backend",
                 "query",
@@ -185,9 +192,7 @@ class Drive:
                 f"trashed=false and '{parent}' in parents and name='{escaped}'",
             )
         )
-        if found is None:
-            return None
-        require(isinstance(found, list) and len(found) <= 1, "duplicate_drive_name")
+        require(len(found) <= 1, "duplicate_drive_name")
         if not found:
             return None
         value = found[0]
@@ -256,29 +261,41 @@ class Drive:
 
 def remote_map(rows):
     counts = collections.Counter(path_key(x["path"]) for x in rows)
+    blocked = {path_key(x["path"]) for x in rows if x.get("reason")}
     out = {}
     for x in rows:
         if not selected(x["path"]) or x["directory"]:
             continue
         k = x["path"]
         parts = k.split("/")
+        ancestors = (path_key("/".join(parts[:i])) for i in range(1, len(parts) + 1))
         require(
-            not x.get("reason")
-            and x.get("md5")
-            and all(counts[path_key("/".join(parts[:i]))] == 1 for i in range(1, len(parts) + 1)),
+            x.get("md5") and all(counts[p] == 1 and p not in blocked for p in ancestors),
             "remote_duplicate_or_unreadable",
         )
         out[k] = x
     return out
 
 
+def check_catalog(cloud, latest):
+    # Pending files are verified separately during transfer. Even if all are
+    # pending, the full scan must corroborate the independent database lookup.
+    record = cloud.get(DB)
+    require(
+        record and latest and all(record[k] == latest[k] for k in ("id", "md5", "bytes")),
+        "drive_catalog_mismatch",
+    )
+
+
 def save_state(state, doc):
     save(state / "baseline.json", doc)
 
 
-def bootstrap(root, state, identity, local, cloud):
+def bootstrap(root, state, identity, local, cloud, *, latest=None):
     require(not (state / "baseline.json").exists(), "already_initialized")
     rem = remote_map(cloud)
+    if latest is not None:
+        check_catalog(rem, latest)
     keep = {}
     for r in local:
         k = r["path"]
@@ -432,12 +449,14 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
         require(latest["md5"] in (known[DB][1], newmd), "database_conflict")
         if force:
             cloud = remote_map(backend.full())
+            check_catalog(cloud, latest)
+            pending_keys = set(pending)
             for k, old in known.items():
-                if k != DB and k not in pending:
-                    require(
-                        k in cloud and cloud[k]["md5"] == old[1] and cloud[k]["id"] == old[2],
-                        "remote_drift",
-                    )
+                # An upload may have succeeded without an acknowledgement.
+                # Its contents can change, but the recorded ID must still be present.
+                require(k in cloud and cloud[k]["id"] == old[2], "remote_drift")
+                if k != DB and k not in pending_keys:
+                    require(cloud[k]["md5"] == old[1], "remote_drift")
             # Re-hash registered JSON nightly. PDF is checked on change or by explicit full verification.
             for k in inventory:
                 if (
@@ -570,7 +589,6 @@ def task(root, state, remote, folder, exe, *, init=False, apply=False, audit=Fal
                 if selected(r["path"]) and not r["directory"]
             }
             local = local_inventory(root, include_hash=names)
-            cloud = backend.full()
             check = backend.info(DB)
             require(
                 check
@@ -578,7 +596,7 @@ def task(root, state, remote, folder, exe, *, init=False, apply=False, audit=Fal
                 and check["sha"] == digest(root / DB, "sha256"),
                 "initial_cloud_mismatch",
             )
-            return bootstrap(root, state, signature, local, cloud)
+            return bootstrap(root, state, signature, local, backend.full(), latest=check)
         require(shutil.disk_usage(state).free > 3 * 2**30, "low_disk")
         result = cycle(root, state, backend, signature, apply, audit)
         if apply:
@@ -619,6 +637,9 @@ def main():
             apply=args.apply,
             audit=args.audit,
         )
+    except KeyboardInterrupt:
+        print(json.dumps({"status": "held", "reason": "interrupted"}), file=sys.stderr)
+        return 130
     except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         note = str(exc)
         if not re.fullmatch("[a-z0-9_]{1,70}", note):

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import os
 import re
 import stat
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 GOOGLE_FOLDER = "application/vnd.google-apps.folder"
@@ -16,20 +19,91 @@ GOOGLE_MIME_PREFIX = "application/vnd.google-apps."
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def call_json(exe, args):
-    proc = subprocess.run(
-        [exe, *args],
-        stdin=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        capture_output=True,
-        timeout=300,
-        check=False,
-        encoding="utf-8",
-        errors="replace",
-    )
+def _batch_process(cmd, options, timeout, stop):
+    """Workers receive cancellation from the main thread, including on Windows."""
+    if stop.is_set():
+        raise RuntimeError("drive_cancelled")
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as child:
+        try:
+            while not stop.is_set():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise RuntimeError("drive_timeout")
+                try:
+                    out, err = child.communicate(timeout=min(0.25, left))
+                except subprocess.TimeoutExpired:
+                    continue
+                return subprocess.CompletedProcess(cmd, child.returncode, out, err)
+            raise RuntimeError("drive_cancelled")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+
+
+def run_drive(exe, args, timeout, *, stop=None):
+    """Keep the command, paths, query output and provider diagnostics out of errors."""
+    cmd = [exe, *args]
+    options = {
+        "stdin": subprocess.DEVNULL,
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    }
+    try:
+        if stop is None:
+            proc = subprocess.run(cmd, **options, capture_output=True, timeout=timeout, check=False)
+        else:
+            proc = _batch_process(cmd, options, timeout, stop)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("drive_timeout") from None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise RuntimeError("drive_process_error") from None
+    diagnostics = (proc.stderr or b"").lower()
+    if b"invalid_grant" in diagnostics:
+        raise RuntimeError("drive_auth")
+    if b"search result incomplete" in diagnostics or b"incompletesearch" in diagnostics:
+        raise RuntimeError("drive_incomplete_search")
     if proc.returncode:
-        raise RuntimeError("Drive inventory unavailable")
-    return json.loads(proc.stdout)
+        op = args[0] if args and args[0] in ("backend", "copyto", "mkdir") else "command"
+        raise RuntimeError(f"drive_{op}_error")
+    return proc.stdout
+
+
+def query_rows(raw):
+    """rclone can encode a successful query with no matches as JSON null."""
+    try:
+        rows = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        raise RuntimeError("drive_invalid_json") from None
+    if rows is None:
+        return []
+    if type(rows) is not list:
+        raise RuntimeError("drive_invalid_listing")
+    for row in rows:
+        if type(row) is not dict:
+            raise RuntimeError("drive_invalid_entry")
+        parents = row.get("parents")
+        size = row.get("size")
+        if not (
+            isinstance(row.get("id"), str)
+            and DRIVE_ID.fullmatch(row["id"])
+            and isinstance(row.get("name"), str)
+            and isinstance(row.get("mimeType"), str)
+            and row["mimeType"]
+            and row.get("trashed", False) is False
+            and isinstance(parents, list)
+            and parents
+            and all(isinstance(p, str) and DRIVE_ID.fullmatch(p) for p in parents)
+            and (size is None or re.fullmatch("[0-9]{1,20}", str(size)))
+            and isinstance(row.get("md5Checksum", ""), str)
+            and isinstance(row.get("sha256Checksum", ""), str)
+        ):
+            raise RuntimeError("drive_invalid_entry")
+    return rows
+
+
+def call_json(exe, args, *, stop=None):
+    return query_rows(run_drive(exe, args, 300, stop=stop))
 
 
 def item(path, directory, size=None, checksum=None, object_id=None, reason=None):
@@ -93,6 +167,51 @@ def local_inventory(root, include_hash=True, previous=(), exclude_hash=()):
     return rows
 
 
+@contextlib.contextmanager
+def _query_pool():
+    stop = threading.Event()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        try:
+            yield pool, stop
+        finally:
+            # Signal running queries before the executor joins its workers.
+            stop.set()
+
+
+def _list_level(pool, stop, exe, endpoint, ids):
+    def read_batch(batch):
+        parents = " or ".join(f"'{object_id}' in parents" for object_id in batch)
+        return call_json(
+            exe,
+            [
+                "backend",
+                "query",
+                endpoint,
+                f"trashed = false and ({parents})",
+                "--tpslimit",
+                "3",
+                "--tpslimit-burst",
+                "2",
+            ],
+            stop=stop,
+        )
+
+    jobs = {}
+    for index in range(0, len(ids), 60):
+        batch = ids[index : index + 60]
+        jobs[pool.submit(read_batch, batch)] = batch
+    pending = set(jobs)
+    while pending:
+        # A bounded wait lets the main thread handle Ctrl+C on Windows.
+        done, pending = concurrent.futures.wait(
+            pending, timeout=0.25, return_when=concurrent.futures.FIRST_COMPLETED
+        )
+        for job in done:
+            job.result()
+    for job, batch in jobs.items():
+        yield batch, job.result()
+
+
 def drive_inventory(exe, endpoint, root_id):
     """List literal Drive names and IDs without dereferencing shortcut targets."""
     if not DRIVE_ID.fullmatch(root_id):
@@ -100,40 +219,18 @@ def drive_inventory(exe, endpoint, root_id):
     rows = []
     level = {root_id: ""}
     visited = {root_id}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with _query_pool() as (pool, stop):
         while level:
-            ids = list(level)
-            batches = [ids[index : index + 60] for index in range(0, len(ids), 60)]
-
-            def read_batch(batch):
-                parents = " or ".join(f"'{object_id}' in parents" for object_id in batch)
-                return call_json(
-                    exe,
-                    [
-                        "backend",
-                        "query",
-                        endpoint,
-                        f"trashed = false and ({parents})",
-                        "--tpslimit",
-                        "3",
-                        "--tpslimit-burst",
-                        "2",
-                    ],
-                )
-
             next_level = {}
-            for listing in pool.map(read_batch, batches):
-                for entry in listing or []:
-                    parents = set(entry.get("parents", [])).intersection(level)
+            for batch, listing in _list_level(pool, stop, exe, endpoint, sorted(level)):
+                for entry in listing:
+                    # A multi-parent object may also occur in another batch.
+                    parents = sorted(set(entry["parents"]).intersection(batch))
                     if not parents:
-                        raise RuntimeError(
-                            "Drive query returned an object without a requested parent"
-                        )
+                        raise RuntimeError("drive_unexpected_parent")
                     for parent in parents:
                         name = entry["name"]
                         object_id = entry["id"]
-                        if not DRIVE_ID.fullmatch(object_id):
-                            raise RuntimeError("Drive query returned an unexpected ID format")
                         prefix = level[parent]
                         name_reason = None
                         if (

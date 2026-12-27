@@ -8,7 +8,7 @@ PowerLit MCP 0.9.0 增加跨论文检索和按版本授权的目录服务。已�
 
 ~~~powershell
 uv sync --locked --python 3.13
-uv run --locked pytest -q tests/check_drive.py tests/check_catalog.py tests/check_wire.py tests/check_publication.py
+uv run --locked pytest -q tests/check_drive.py tests/check_inventory.py tests/check_catalog.py tests/check_wire.py tests/check_publication.py
 ~~~
 
 `tests/check_publication.py` 演示从题录、原文、确认清单到检索、取文的完整流程。`tests/check_drive.py` 包括数据库变更、WAL 快照、云端冲突和确认丢失。`tests/check_wire.py` 验证传输中断后从已核对的前缀继续。`tests/check_catalog.py` 包括无 DOI 论文、版本变化、授权、分页及撤销。
@@ -45,6 +45,14 @@ uv run --locked powerlit-catalog --help
 | `--socket`、`--callback`、`--peer-user` | 读取通道、授权回调通道和可信宿主系统用户 |
 
 计时器和进程启动由部署方管理。请将所有状态、凭据、授权清单和日志放到仓库与数据源目录之外。发布端遇到批量变动、已撤回原文或异常删除时应暂停并检查。旧版本数据的保留与清理由管理员安排，回退数据时仍需保留最新权限撤销记录。
+
+## Drive 清单核对与恢复
+
+首次对账、指定 `--audit` 或触发定期全量核对时，程序从指定根目录按名称查找 `literature/metadata/papers.db`，再与分批清单交叉核对目录标识、数据库标识、大小和摘要。已登记且待更新的文件也必须在清单中保留原标识。平时的增量检查仍按文件变化执行，无需重新初始化已有基线。
+
+- 子目录查询可返回空列表或 `null`。根目录缺少文献库、数据库不一致、查询报告结果不完整或受管路径有歧义时，本轮停止，保留原基线。核实目标目录、授权和云端变动后，先用 `--audit` 检查，再按原配置继续。
+- Windows 查询在后台运行。全量扫描中按 Ctrl+C 会结束本轮并行查询，命令返回 130。上传中断后可用原配置重试，程序会核对已传文件。普通错误返回 2，命令行只报告状态与错误类别。
+- 清单查询依赖 rclone 的输出和诊断。请保留标准错误输出，以便识别搜索不完整的提示。分批查询期间应避免其他程序同时修改同一目录。
 
 ## 工作台接入
 

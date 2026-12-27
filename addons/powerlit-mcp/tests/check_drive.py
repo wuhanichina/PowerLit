@@ -95,6 +95,50 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.runonce()["upload"], 0)
         self.assertEqual(self.cloud.writes, [])
 
+    def test_missing_or_inconsistent_inventory_with_every_file_pending(self):
+        self.addrow(2)
+        w.save(self.root / "literature/json/x1.json", {"content": "new"})
+        before = (self.state / "baseline.json").read_bytes()
+        listing = self.cloud.full()
+        for key, value in ((None, None), ("id", "other"), ("md5", "other"), ("bytes", 0)):
+            broken = [{**r, key: value} if r["path"] == w.DB else r for r in listing] if key else []
+            with (
+                self.subTest(field=key),
+                patch.object(self.cloud, "full", return_value=broken),
+                self.assertRaisesRegex(ValueError, "drive_catalog_mismatch"),
+            ):
+                self.runonce(audit=True)
+            self.assertEqual(self.cloud.writes, [])
+            self.assertEqual((self.state / "baseline.json").read_bytes(), before)
+        partial = [r for r in listing if r["path"] != "literature/json/x1.json"]
+        with (
+            patch.object(self.cloud, "full", return_value=partial),
+            self.assertRaisesRegex(ValueError, "remote_drift"),
+        ):
+            self.runonce(audit=True)
+        self.assertEqual(self.cloud.writes, [])
+        self.assertEqual((self.state / "baseline.json").read_bytes(), before)
+        self.runonce(audit=True)
+        self.assertEqual(
+            self.cloud.writes, ["literature/json/x1.json", "literature/json/x2.json", w.DB]
+        )
+        self.assertEqual(self.runonce(audit=True)["upload"], 0)
+
+    def test_initial_catalog_requires_matching_point_lookup(self):
+        fresh = self.state.parent / "new-state"
+        fresh.mkdir()
+        with self.assertRaisesRegex(ValueError, "drive_catalog_mismatch"):
+            w.bootstrap(
+                self.root,
+                fresh,
+                "test",
+                w.local_inventory(self.root),
+                self.cloud.full(),
+                latest={**self.cloud.info(w.DB), "id": "other"},
+            )
+        self.assertEqual(list(fresh.iterdir()), [])
+        self.assertFalse(self.cloud.writes)
+
     def test_in_place(self):
         k = self.addrow(2)
         self.assertEqual(self.runonce(False)["status"], "pending")
@@ -143,6 +187,16 @@ class Cases(unittest.TestCase):
         self.cloud.fail = None
         self.runonce()
         self.assertEqual(self.cloud.writes, [k, w.DB])
+
+    def test_audit_recovers_ack_lost_on_edited_file(self):
+        key = "literature/json/x1.json"
+        w.save(self.root / key, {"content": "revised"})
+        self.cloud.fail = key
+        with self.assertRaisesRegex(RuntimeError, "ack_lost"):
+            self.runonce(audit=True)
+        self.cloud.fail = None
+        self.assertEqual(self.runonce(audit=True)["adopted"], 1)
+        self.assertEqual(self.cloud.writes, [key])
 
     def test_conflict(self):
         k = "literature/json/x1.json"

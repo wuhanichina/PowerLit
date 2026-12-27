@@ -36,7 +36,15 @@ def test_checkpoint_to_original(tmp_path):
     local = drive.local_inventory(source)
     remote = [{**row, "id": str(n)} for n, row in enumerate(local)]
     drive.bootstrap(source, checkpoint, "unit", local, remote)
+    # A transiently unavailable file must not leave a metadata-only projection
+    # that an unchanged checkpoint would then keep using.
+    hidden = paper.rename(root / "json" / "moved.tmp")
+    with pytest.raises(FileNotFoundError):
+        prepare.project(root, checkpoint, state)
+    assert not (state / "projection.json").exists()
+    hidden.rename(paper)
     confirmed = prepare.project(root, checkpoint, state)
+    assert next(iter(confirmed["catalog"].values()))["availability"] == "ready"
     from unittest.mock import patch
 
     record = list(next(prepare.rows(root / "metadata" / "papers.db", include_issue=True)))

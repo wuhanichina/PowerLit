@@ -2,9 +2,11 @@
 
 import contextlib
 import hashlib
+import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -95,6 +97,168 @@ class Cases(unittest.TestCase):
     def test_unchanged(self):
         self.assertEqual(self.runonce()["upload"], 0)
         self.assertEqual(self.cloud.writes, [])
+
+    def test_clean_audit_does_not_republish(self):
+        checkpoint = self.state / "baseline.json"
+        before = w.load(checkpoint)
+        before.update(audit=0, changed="2020-01-01T00:00:00+00:00")
+        w.save_state(self.state, before)
+        result = self.runonce()
+        after = w.load(checkpoint)
+        self.assertGreater(after["audit"], 0)
+        self.assertEqual(after["changed"], before["changed"])
+        self.assertEqual(result["last_published"], before["changed"])
+        self.assertNotIn("audit", self.runonce())
+        self.assertFalse(self.cloud.writes)
+
+    def test_noop_keeps_relay_cache_but_json_edit_invalidates_it(self):
+        from powerlit_mcp.catalog import relay
+
+        mirror = self.state.parent / "mirror"
+        mirror.mkdir()
+        mark = self.runonce()
+        w.save(
+            mirror / "latest-relay.json",
+            {
+                "ok": True,
+                "schema": relay.PROJECTION_SCHEMA,
+                "drive_checkpoint": mark["db_sha256"],
+                "drive_changed": mark["last_published"],
+                "remote_checked": time.time(),
+            },
+        )
+        w.save(self.state / "latest.json", self.runonce(audit=True))
+        with (
+            patch.object(
+                relay, "project", side_effect=RuntimeError("projection requested")
+            ) as build,
+            patch.object(relay, "publish") as send,
+        ):
+            result = relay.cycle(self.root, self.state, mirror, Path("unused"), "unused")
+            self.assertTrue(result["noop"])
+            build.assert_not_called()
+            w.save(self.root / "literature/json/x1.json", {"content": "new evidence"})
+            w.save(self.state / "latest.json", self.runonce())
+            with self.assertRaisesRegex(RuntimeError, "projection requested"):
+                relay.cycle(self.root, self.state, mirror, Path("unused"), "unused")
+            build.assert_called_once()
+            send.assert_not_called()
+
+    def test_filtered_inventory_equals_complete_inventory(self):
+        for name in (
+            "literature/reference/电网/2024/a.PDF",
+            "literature/json/电网/2024/a.JSON",
+            "literature/reports/unused.json",
+            "incoming_pdf/incoming.pdf",
+            "literature/json/other.txt",
+            "literature/json-extra/x.json",
+        ):
+            f = self.root / name
+            f.parent.mkdir(exist_ok=True, parents=True)
+            f.write_bytes(b"test")
+
+        def selected_rows(rows):
+            return {r["path"]: r for r in rows if not r["directory"] and w.selected(r["path"])}
+
+        expected = selected_rows(w.local_inventory(self.root, False))
+        self.assertEqual(len(expected), 4)
+        scan = os.scandir
+
+        def guard(base):
+            self.assertNotIn(Path(base).name, {"reports", "incoming_pdf", "json-extra"})
+            return scan(base)
+
+        # Intercept only inventory calls. On POSIX shutil also calls
+        # os.scandir with a file descriptor when cleaning temporary folders.
+        with patch.object(inventory, "os", wraps=os) as fs:
+            fs.scandir.side_effect = guard
+            actual = w.local_inventory(self.root, False, descend=w._managed_directory)
+            self.assertEqual(selected_rows(actual), expected)
+            self.assertEqual(self.runonce()["unregistered_skipped"], 2)
+
+    def test_mismatched_cloud_after_checkpoint_still_held(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            c.execute("pragma journal_mode=wal")
+            self.addrow(2)
+            self.runonce()
+            c.execute("pragma wal_checkpoint(TRUNCATE)")
+        self.cloud.writes.clear()
+        baseline = (self.state / "baseline.json").read_bytes()
+        (self.cloud.root / w.DB).write_bytes(b"independent version")
+        with self.assertRaisesRegex(ValueError, "database_conflict"):
+            self.runonce()
+        self.assertEqual((self.state / "baseline.json").read_bytes(), baseline)
+        self.assertFalse(self.cloud.writes)
+
+    def test_metadata_only_touch_then_real_edit(self):
+        key = "literature/json/x1.json"
+        f = self.root / key
+        before = w.load(self.state / "baseline.json")["changed"]
+        os.utime(f, (1000000000, 1000000000))
+        with patch.object(w, "utc", return_value="2025-05-01T00:00:00+00:00"):
+            first = self.runonce()
+            self.assertEqual(first["last_published"], before)
+            self.assertEqual(first["adopted"], 1)
+            self.assertFalse(self.cloud.writes)
+            self.assertEqual(self.runonce()["files_changed"], 0)
+            w.save(f, {"content": "another edition"})
+            self.assertNotEqual(self.runonce()["last_published"], before)
+            self.assertEqual(self.cloud.writes, [key])
+
+    def test_acknowledged_wal_checkpoint(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            c.execute("pragma journal_mode=wal")
+            c.execute("create table earlier_revision(i integer)")
+            c.execute("create index ix_revision on earlier_revision(i)")
+            self.addrow(2)
+            published = self.runonce()
+            self.assertEqual(published["upload"], 2)
+            c.execute("pragma wal_checkpoint(TRUNCATE)")
+        self.cloud.writes.clear()
+        backups = set((self.state / "backups").iterdir())
+        for step, audit in enumerate((False, True, False, True)):
+            if step == 2:
+                os.utime(self.db, (1000000010, 1000000010))
+            r = self.runonce(audit=audit)
+            self.assertEqual(r["upload"], 0)
+            self.assertEqual(r["last_published"], published["last_published"])
+            self.assertEqual(r["db_sha256"], published["db_sha256"])
+        self.assertFalse(self.cloud.writes)
+        self.assertEqual(backups, set((self.state / "backups").iterdir()))
+        self.addrow(3)
+        self.assertEqual(self.runonce()["upload"], 2)
+        self.assertEqual(len(w.dbrefs(self.cloud.root / w.DB)[1]), 3)
+
+    def test_same_row_count_after_wal_still_publishes_real_change(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            c.execute("pragma journal_mode=wal")
+            c.execute("create table notes(note text)")
+            c.execute("insert into notes values ('before')")
+            c.commit()
+            before = self.runonce()
+            c.execute("pragma wal_checkpoint(TRUNCATE)")
+        self.cloud.writes.clear()
+        self.assertEqual(self.runonce()["upload"], 0)
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("update notes set note='edited'")
+        after = self.runonce()
+        self.assertEqual(self.cloud.writes, [w.DB])
+        self.assertNotEqual(after["last_published"], before["last_published"])
+        self.assertNotEqual(after["db_sha256"], before["db_sha256"])
+        with contextlib.closing(sqlite3.connect(self.cloud.root / w.DB)) as cloud:
+            self.assertEqual(cloud.execute("select note from notes").fetchone()[0], "edited")
+
+    def test_edit_between_wal_checkpoint_and_next_cycle(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            c.execute("pragma journal_mode=wal")
+            self.addrow(2)
+            self.runonce()
+            c.execute("pragma wal_checkpoint(TRUNCATE)")
+        self.cloud.writes.clear()
+        self.addrow(3)
+        result = self.runonce()
+        self.assertEqual(self.cloud.writes, ["literature/json/x3.json", w.DB])
+        self.assertEqual(result["rows"], 3)
 
     def test_malformed_baseline_held_before_cloud_lookup(self):
         path = self.state / "baseline.json"
@@ -281,12 +445,16 @@ class Cases(unittest.TestCase):
 
     def test_audit_recovers_ack_lost_on_edited_file(self):
         key = "literature/json/x1.json"
+        before = self.runonce()["last_published"]
         w.save(self.root / key, {"content": "revised"})
         self.cloud.fail = key
         with self.assertRaisesRegex(RuntimeError, "ack_lost"):
             self.runonce(audit=True)
         self.cloud.fail = None
-        self.assertEqual(self.runonce(audit=True)["adopted"], 1)
+        result = self.runonce(audit=True)
+        self.assertEqual(result["adopted"], 1)
+        self.assertEqual(result["upload"], 0)
+        self.assertNotEqual(result["last_published"], before)
         self.assertEqual(self.cloud.writes, [key])
 
     def test_audit_recovers_hash_only_edit_after_ack_loss(self):

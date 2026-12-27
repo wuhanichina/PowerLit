@@ -71,6 +71,17 @@ def selected(k):
     )
 
 
+def _managed_directory(name):
+    """Only descend into ancestors of files accepted by selected()."""
+    key = name.lower()
+    return key in {
+        "literature",
+        "literature/metadata",
+        "literature/json",
+        "literature/reference",
+    } or key.startswith(("literature/json/", "literature/reference/"))
+
+
 def stamp(p):
     s = p.stat()
     return [s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino]
@@ -499,7 +510,7 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
     require(latest and latest["id"] == known[DB][2], "drive_database_identity")
     inventory = {
         r["path"]: r
-        for r in local_inventory(root, False)
+        for r in local_inventory(root, False, descend=_managed_directory)
         if selected(r["path"]) and not r["directory"]
     }
     require(DB in inventory, "library_unavailable")
@@ -527,10 +538,12 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
             require(not set(doc["ids"]) - ids, "catalog_removal_needs_review")
             require(not ((refs - set(norm)) - set(doc["missing"])), "registered_file_missing")
             newmd = digest(snap)
+            # A checkpoint may predate the last scan. A new row rules out
+            # equivalence to the old baseline, but not to an unacknowledged upload.
             if (
                 not fresh[1]
                 and latest["md5"] != newmd
-                and (latest["md5"] != known[DB][1] or not revision)
+                and (latest["md5"] != known[DB][1] or len(ids) == len(doc["ids"]))
             ):
                 replay = match_checkpoint_snapshot(state, snap, latest)
                 if replay is not None:
@@ -567,7 +580,7 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
         report["unregistered_skipped"] = sum(path_key(p) not in refs for p in pending)
         todo = sorted(p for p in pending if path_key(p) in refs)
         report["files_changed"] = len(todo)
-        changed = False
+        content_changed = False
         for k in todo:
             require(valid_path(k) and (root / k).resolve().is_relative_to(root), "unsafe_source")
             f = stage / "data"
@@ -599,13 +612,15 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
                 with f.open("rb") as pdf:
                     require(b"%PDF-" in pdf.read(1024), "invalid_pdf")
             md = digest(f)
-            fid, action = transfer(state, backend, k, f, md, known.get(k), commit)
+            prior = known.get(k)
+            fid, action = transfer(state, backend, k, f, md, prior, commit)
             if action == "pending":
                 report["status"] = "pending"
             else:
                 known[k] = [inventory[k]["stamp"], md, fid]
                 report["upload" if action == "published" else "adopted"] += 1
-                changed = True
+                if prior is None or prior[1] != md:
+                    content_changed = True
         require(
             dbstamp(db) == trigger and all(stable(inventory[k]["stamp"], root / k) for k in todo),
             "changed_during_batch",
@@ -622,6 +637,7 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
                 else:
                     known[DB] = [trigger[0], newmd, fid]
                     report["upload" if action == "published" else "adopted"] += 1
+                    content_changed = True
             if commit:
                 doc.update(
                     dbstamp=trigger,
@@ -633,9 +649,11 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
                 if force:
                     doc["audit"] = now
                 report["rows"] = len(ids)
-                changed = True
-        if changed and commit:
-            doc["changed"] = utc()
+        if commit and (revision or force or todo):
+            # Persist the new audit time and file stamps even on a no-op. The
+            # relay uses "changed" as a content revision, not a heartbeat.
+            if content_changed:
+                doc["changed"] = datetime.now(UTC).isoformat(timespec="microseconds")
             save_state(state, doc)
     report.update(
         db_sha256=doc["db_sha256"],

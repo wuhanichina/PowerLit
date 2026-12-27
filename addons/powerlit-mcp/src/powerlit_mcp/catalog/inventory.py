@@ -127,19 +127,20 @@ def item(path, directory, size=None, checksum=None, object_id=None, reason=None)
     return result
 
 
-def local_inventory(root, include_hash=True, previous=(), exclude_hash=()):
+def local_inventory(root, include_hash=True, previous=(), exclude_hash=(), *, descend=None):
+    """Scan fresh entries. Optional pruning never follows links or reparse points."""
     root = Path(root)
     if not root.is_dir():
         raise RuntimeError(f"Local directory unavailable: {root}")
     previous = {row["path"]: row for row in previous if row.get("stamp")}
     exclude_hash = set(exclude_hash)
     rows = []
-    stack = [root]
+    stack = [(root, "")]
     while stack:
-        base = stack.pop()
+        base, prefix = stack.pop()
         with os.scandir(base) as entries:
             for entry in entries:
-                name = Path(entry.path).relative_to(root).as_posix()
+                name = prefix + entry.name
                 info = entry.stat(follow_symlinks=False)
                 attributes = getattr(info, "st_file_attributes", 0)
                 is_link = entry.is_symlink() or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
@@ -148,7 +149,8 @@ def local_inventory(root, include_hash=True, previous=(), exclude_hash=()):
                     rows.append(item(name, directory, reason="reparse point or symbolic link"))
                 elif directory:
                     rows.append(item(name, True))
-                    stack.append(Path(entry.path))
+                    if descend is None or descend(name):
+                        stack.append((entry.path, name + "/"))
                 elif stat.S_ISREG(info.st_mode):
                     stamp = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino]
                     row = item(name, False, info.st_size)

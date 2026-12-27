@@ -3,12 +3,14 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from powerlit_mcp.catalog import drive, inventory
 
@@ -79,6 +81,34 @@ class Queries(unittest.TestCase):
             drive.remote_map(listing(parents + [file("b", "a%2Fb.json", "j")])),
         )
 
+    def test_incremental_creation_checks_siblings_only_once(self):
+        backend = drive.Drive(PROFILE)
+        # No nightly inventory for this incremental batch.
+        names = [file("x", "e\u0301.json", "j"), folder("y", "OTHER", "j")]
+        with patch.object(backend, "run", return_value=json.dumps(names)) as run:
+            for name in ("\u00e9.json", "other"):
+                with self.assertRaisesRegex(ValueError, "remote_duplicate_or_unreadable"):
+                    backend.check_new_name("j", name)
+            backend.check_new_name("j", "new.json")
+            with self.assertRaisesRegex(ValueError, "remote_duplicate_or_unreadable"):
+                backend.check_new_name("j", "New.json")
+            self.assertEqual(run.call_count, 1)
+
+    def test_create_alias_rejected_before_mkdir_or_copy(self):
+        for name in ("chapter", "study.json"):
+            backend = drive.Drive(PROFILE)
+            backend.dirs.update({"literature": "lib", "literature/json": "j"})
+            path = "literature/json/" + ("chapter/x.json" if name == "chapter" else name)
+            with (
+                patch.object(backend, "find", return_value=None),
+                patch.object(
+                    backend, "run", return_value=json.dumps([file("x", name.upper(), "j")])
+                ) as run,
+                self.assertRaisesRegex(ValueError, "remote_duplicate_or_unreadable"),
+            ):
+                backend.write("synthetic", path, None)
+            self.assertEqual([c.args[0] for c in run.call_args_list], ["backend"])
+
     def test_root_chain(self):
         backend = drive.Drive(PROFILE)
         with (
@@ -136,15 +166,19 @@ class Queries(unittest.TestCase):
 class Commands(unittest.TestCase):
     def test_no_flag_and_no_stdin(self):
         backend = drive.Drive(PROFILE)
-        with patch.object(
-            inventory.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess([], 0, b"[]", b"notice"),
-        ) as run:
-            with patch.object(subprocess, "CREATE_NO_WINDOW", 0, create=True):
-                del subprocess.CREATE_NO_WINDOW
-                self.assertEqual(inventory.call_json("rclone", ["backend", "query"]), [])
-                self.assertEqual(backend.run("copyto", "src", "dest"), b"[]")
+        run = MagicMock()
+        child = run.return_value.__enter__.return_value
+        child.communicate.return_value = (b"[]", b"notice")
+        child.returncode = 0
+        fake = SimpleNamespace(
+            Popen=run,
+            DEVNULL=subprocess.DEVNULL,
+            PIPE=subprocess.PIPE,
+            CompletedProcess=subprocess.CompletedProcess,
+        )
+        with patch.object(inventory, "subprocess", fake):
+            self.assertEqual(inventory.call_json("rclone", ["backend", "query"]), [])
+            self.assertEqual(backend.run("copyto", "src", "dest"), b"[]")
             for call in run.call_args_list:
                 self.assertEqual(call.kwargs["creationflags"], 0)
                 self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
@@ -156,11 +190,10 @@ class Commands(unittest.TestCase):
             (1, b"invalid_grant", "drive_auth"),
             (1, b"unexpected", "drive_backend_error"),
         ):
-            with patch.object(
-                subprocess,
-                "run",
-                return_value=subprocess.CompletedProcess([], rc, b"[]", err + b" PRIVATE"),
-            ):
+            with patch.object(subprocess, "Popen") as run:
+                child = run.return_value.__enter__.return_value
+                child.returncode = rc
+                child.communicate.return_value = (b"[]", err + b" PRIVATE")
                 for call in (
                     lambda: inventory.call_json("rclone", ["backend", "query"]),
                     lambda: drive.Drive(PROFILE).find("root", "PRIVATE"),
@@ -172,10 +205,25 @@ class Commands(unittest.TestCase):
             (OSError("PRIVATE"), "drive_process_error"),
         ):
             with (
-                patch.object(subprocess, "run", side_effect=failure),
+                patch.object(subprocess, "Popen", side_effect=failure),
                 self.assertRaisesRegex(RuntimeError, "^" + code + "$"),
             ):
                 inventory.call_json("rclone", ["backend", "query"])
+
+    def test_log_redirect_does_not_mask_incomplete_search(self):
+        cmd = (
+            "import os,sys; print('[]'); "
+            "assert os.getenv('RCLONE_CONFIG')=='fixture'; "
+            "print('search result INCOMPLETE' if 'RCLONE_LOG_FILE' not in os.environ "
+            "and 'RCLONE_LOG_LEVEL' not in os.environ else '',file=sys.stderr)"
+        )
+        with patch.dict(
+            os.environ, RCLONE_LOG_FILE="ignored", RCLONE_LOG_LEVEL="OFF", RCLONE_CONFIG="fixture"
+        ):
+            for stop in (None, threading.Event()):
+                with self.assertRaisesRegex(RuntimeError, "drive_incomplete_search"):
+                    inventory.call_json(sys.executable, ["-I", "-B", "-c", cmd], stop=stop)
+            self.assertEqual(os.environ["RCLONE_LOG_FILE"], "ignored")
 
     def test_cli_interrupt(self):
         err = io.StringIO()

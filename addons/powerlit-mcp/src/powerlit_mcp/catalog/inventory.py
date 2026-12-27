@@ -19,14 +19,14 @@ GOOGLE_MIME_PREFIX = "application/vnd.google-apps."
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def _batch_process(cmd, options, timeout, stop):
-    """Workers receive cancellation from the main thread, including on Windows."""
-    if stop.is_set():
+def _process(cmd, options, timeout, stop):
+    """Poll in both the main thread and workers so Ctrl+C can interrupt Windows waits."""
+    if stop is not None and stop.is_set():
         raise RuntimeError("drive_cancelled")
     deadline = time.monotonic() + timeout
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options) as child:
         try:
-            while not stop.is_set():
+            while stop is None or not stop.is_set():
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise RuntimeError("drive_timeout")
@@ -45,15 +45,20 @@ def _batch_process(cmd, options, timeout, stop):
 def run_drive(exe, args, timeout, *, stop=None):
     """Keep the command, paths, query output and provider diagnostics out of errors."""
     cmd = [exe, *args]
+    # rclone reports incomplete Drive searches on stderr, even with status 0.
+    # Keep remote credentials/configuration inherited, but not logging overrides.
+    redirect = {"RCLONE_SYSLOG", "RCLONE_QUIET", "RCLONE_VERBOSE"}
     options = {
         "stdin": subprocess.DEVNULL,
         "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        "env": {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in redirect and not k.upper().startswith("RCLONE_LOG_")
+        },
     }
     try:
-        if stop is None:
-            proc = subprocess.run(cmd, **options, capture_output=True, timeout=timeout, check=False)
-        else:
-            proc = _batch_process(cmd, options, timeout, stop)
+        proc = _process(cmd, options, timeout, stop)
     except subprocess.TimeoutExpired:
         raise RuntimeError("drive_timeout") from None
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -149,13 +154,15 @@ def local_inventory(root, include_hash=True, previous=(), exclude_hash=()):
                         try:
                             with open(entry.path, "rb") as stream:
                                 checksum = hashlib.file_digest(stream, "md5").hexdigest()
-                            fresh = entry.stat(follow_symlinks=False)
-                            if [
-                                fresh.st_size,
-                                fresh.st_mtime_ns,
-                                fresh.st_ctime_ns,
-                                fresh.st_ino,
-                            ] == stamp:
+                            # DirEntry.stat caches the first result. On Windows the
+                            # cached inode can be zero even for a regular file.
+                            fresh = os.stat(entry.path, follow_symlinks=False)
+                            if (
+                                stat.S_ISREG(fresh.st_mode)
+                                and [fresh.st_size, fresh.st_mtime_ns, fresh.st_ctime_ns]
+                                == stamp[:3]
+                                and (not stamp[3] or fresh.st_ino == stamp[3])
+                            ):
                                 row["md5"] = checksum
                             else:
                                 row["reason"] = "changed while being hashed"

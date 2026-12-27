@@ -17,10 +17,11 @@ class InventoryLaunch(unittest.TestCase):
     def test_silent_query(self):
         with (
             patch.object(inventory.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True),
-            patch.object(inventory.subprocess, "run") as run,
+            patch.object(inventory.subprocess, "Popen") as run,
         ):
-            run.return_value.returncode = 0
-            run.return_value.stdout = "[]"
+            child = run.return_value.__enter__.return_value
+            child.returncode = 0
+            child.communicate.return_value = (b"[]", b"")
             self.assertEqual(inventory.call_json("rclone", ["backend", "query"]), [])
             self.assertEqual(run.call_args.kwargs["creationflags"], 0x08000000)
             self.assertEqual(run.call_args.kwargs["stdin"], inventory.subprocess.DEVNULL)
@@ -94,6 +95,37 @@ class Cases(unittest.TestCase):
     def test_unchanged(self):
         self.assertEqual(self.runonce()["upload"], 0)
         self.assertEqual(self.cloud.writes, [])
+
+    def test_malformed_baseline_held_before_cloud_lookup(self):
+        path = self.state / "baseline.json"
+        baseline = w.load(path)
+        for doc in (
+            {},
+            [],
+            {k: v for k, v in baseline.items() if k != "files"},
+            {**baseline, "files": {w.DB: []}},
+        ):
+            w.save(path, doc)
+            with patch.object(self.cloud, "info") as read, self.assertRaises(ValueError):
+                self.runonce()
+            read.assert_not_called()
+            self.assertEqual(w.load(path), doc)
+
+    def test_modified_while_hashing(self):
+        key = "literature/json/x1.json"
+        original = w.hashlib.file_digest
+
+        def append_on_read(stream, *args, **kwargs):
+            result = original(stream, *args, **kwargs)
+            with (self.root / key).open("ab") as f:
+                f.write(b" ")
+            return result
+
+        with patch.object(w.hashlib, "file_digest", side_effect=append_on_read):
+            rows = w.local_inventory(self.root, include_hash={key})
+        row = next(r for r in rows if r["path"] == key)
+        self.assertFalse(row.get("md5"))
+        self.assertEqual(row["reason"], "changed while being hashed")
 
     def test_missing_or_inconsistent_inventory_with_every_file_pending(self):
         self.addrow(2)
@@ -188,6 +220,22 @@ class Cases(unittest.TestCase):
         self.runonce()
         self.assertEqual(self.cloud.writes, [k, w.DB])
 
+    def test_new_revision_after_lost_ack_preserves_both_versions(self):
+        self.addrow(2)
+        self.cloud.fail = w.DB
+        with self.assertRaisesRegex(RuntimeError, "ack_lost"):
+            self.runonce()
+        remote = self.cloud.root / w.DB
+        before = w.digest(remote)
+        self.cloud.fail = None
+        self.cloud.writes.clear()
+        self.addrow(3)
+        with self.assertRaisesRegex(ValueError, "database_conflict"):
+            self.runonce(audit=True)
+        self.assertEqual(self.cloud.writes, [])
+        self.assertEqual(w.digest(remote), before)
+        self.assertEqual(len(w.dbrefs(self.db)[1]), 3)
+
     def test_audit_recovers_ack_lost_on_edited_file(self):
         key = "literature/json/x1.json"
         w.save(self.root / key, {"content": "revised"})
@@ -197,6 +245,47 @@ class Cases(unittest.TestCase):
         self.cloud.fail = None
         self.assertEqual(self.runonce(audit=True)["adopted"], 1)
         self.assertEqual(self.cloud.writes, [key])
+
+    def test_audit_recovers_hash_only_edit_after_ack_loss(self):
+        key = "literature/json/x1.json"
+        f = self.root / key
+        f.write_bytes(f.read_bytes().replace(b"1", b"2"))
+        # Reproduce an unchanged file stamp even on systems that update ctime.
+        state = w.load(self.state / "baseline.json")
+        state["files"][key][0] = next(
+            r["stamp"] for r in w.local_inventory(self.root, False) if r["path"] == key
+        )
+        w.save_state(self.state, state)
+        self.cloud.fail = key
+        with self.assertRaisesRegex(RuntimeError, "ack_lost"):
+            self.runonce(audit=True)
+        self.cloud.fail = None
+        self.assertEqual(self.runonce(audit=True)["adopted"], 1)
+        self.assertEqual(self.cloud.writes, [key])
+
+    def test_new_normalized_alias_held_before_upload(self):
+        original = self.addrow(2)
+        local = "literature/json/\u00e9.json"
+        remote = "literature/json/e\u0301.json"
+        (self.root / original).rename(self.root / local)
+        w.save(self.cloud.root / remote, {"content": "another paper"})
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("update papers set parsed_json_path=? where dedupe_key='2'", (local,))
+        before = (self.state / "baseline.json").read_bytes()
+        with self.assertRaisesRegex(ValueError, "remote_duplicate_or_unreadable"):
+            self.runonce(audit=True)
+        self.assertEqual(self.cloud.writes, [])
+        self.assertEqual((self.state / "baseline.json").read_bytes(), before)
+
+    def test_unregistered_pending_does_not_hide_remote_drift(self):
+        key = "literature/json/x1.json"
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("update papers set parsed_json_path=NULL")
+        w.save(self.root / key, {"content": "local change"})
+        w.save(self.cloud.root / key, {"content": "remote change"})
+        with self.assertRaisesRegex(ValueError, "remote_drift"):
+            self.runonce(audit=True)
+        self.assertEqual(self.cloud.writes, [])
 
     def test_conflict(self):
         k = "literature/json/x1.json"

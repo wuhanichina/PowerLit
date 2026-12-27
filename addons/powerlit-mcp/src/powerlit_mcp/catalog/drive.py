@@ -96,6 +96,7 @@ def valid_path(name):
 
 
 def normalize(name):
+    require(isinstance(name, str), "invalid_registered_path")
     fragments = name.replace("\\", "/").split("/literature/")
     path = "literature/" + fragments[-1].removeprefix("literature/")
     require(valid_path(path), "invalid_registered_path")
@@ -155,6 +156,7 @@ class Drive:
         self.endpoint = p["remote"]
         self.root = p["drive_root_id"]
         self.dirs = {"": self.root}
+        self.siblings = {}
         self.raw = p["remote_display"].split(":")[0] + ":"
 
     def run(self, *args, timeout=240):
@@ -199,6 +201,19 @@ class Drive:
         require(value["name"] == name and parent in value["parents"], "drive_target")
         return value
 
+    def check_new_name(self, parent, name):
+        # Exact-name queries can miss another Unicode spelling. Only list the
+        # immediate parent when creating an object, once per parent per run.
+        if parent not in self.siblings:
+            rows = query_rows(
+                self.run("backend", "query", self.raw, f"trashed=false and '{parent}' in parents")
+            )
+            require(all(parent in row["parents"] for row in rows), "drive_target")
+            self.siblings[parent] = {path_key(row["name"]) for row in rows}
+        key = path_key(name)
+        require(key not in self.siblings[parent], "remote_duplicate_or_unreadable")
+        self.siblings[parent].add(key)
+
     def parent(self, path, make=False):
         k = ""
         for part in path.split("/")[:-1]:
@@ -208,6 +223,7 @@ class Drive:
                 continue
             v = self.find(self.dirs[last], part)
             if v is None and make:
+                self.check_new_name(self.dirs[last], part)
                 self.run("mkdir", self.endpoint + k, "--drive-skip-shortcuts")
                 v = self.find(self.dirs[last], part)
             if v is None:
@@ -223,18 +239,25 @@ class Drive:
         if not f:
             return None
         require(
-            not f["mimeType"].startswith("application/vnd.google-apps.") and f.get("md5Checksum"),
+            not f["mimeType"].startswith("application/vnd.google-apps.")
+            and f.get("md5Checksum")
+            and (
+                f.get("size") is not None or f["md5Checksum"] == "d41d8cd98f00b204e9800998ecf8427e"
+            ),
             "invalid_destination",
         )
         return {
             "md5": f["md5Checksum"],
             "id": f["id"],
-            "bytes": int(f.get("size", 0)),
+            "bytes": int(f.get("size") or 0),
             "sha": f.get("sha256Checksum"),
         }
 
     def write(self, file, path, expected):
-        self.parent(path, True)
+        parent = self.parent(path, True)
+        require(parent, "drive_target")
+        if expected is None:
+            self.check_new_name(parent, path.split("/")[-1])
         require(self.info(path) == expected, "concurrent_drive_change")
         flags = [
             "--drive-skip-shortcuts",
@@ -259,11 +282,22 @@ class Drive:
         )
 
 
-def remote_map(rows):
+def remote_map(rows, *, additions=()):
     counts = collections.Counter(path_key(x["path"]) for x in rows)
     blocked = {path_key(x["path"]) for x in rows if x.get("reason")}
+    # Reject aliases of both the leaf and its directory components before
+    # starting transfers. An exact match can be an unacknowledged upload.
+    targets = {}
+    for k in additions:
+        parts = k.split("/")
+        for i in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:i])
+            target = (prefix, i < len(parts))
+            require(targets.setdefault(path_key(prefix), target) == target, "ambiguous_paths")
     out = {}
     for x in rows:
+        if targets and (target := targets.get(path_key(x["path"]))):
+            require(target == (x["path"], x["directory"]), "remote_duplicate_or_unreadable")
         if not selected(x["path"]) or x["directory"]:
             continue
         k = x["path"]
@@ -394,7 +428,30 @@ def transfer(state, backend, k, src, md5, prior, commit):
 
 def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
     doc = load(state / "baseline.json")
-    require(doc["identity"] == identity and doc["version"] == SCHEMA, "endpoint_mismatch")
+    require(
+        isinstance(doc, dict) and doc.get("identity") == identity and doc.get("version") == SCHEMA,
+        "endpoint_mismatch",
+    )
+    require(
+        isinstance(doc.get("files"), dict)
+        and DB in doc["files"]
+        and isinstance(doc.get("ids"), list)
+        and isinstance(doc.get("missing"), list)
+        and isinstance(doc.get("dbstamp"), list)
+        and isinstance(doc.get("audit"), (int, float))
+        and {"rows", "db_sha256", "changed"} <= doc.keys()
+        and all(
+            isinstance(v, list)
+            and len(v) == 3
+            and isinstance(v[0], list)
+            and isinstance(v[1], str)
+            and re.fullmatch("[0-9a-f]{32}", v[1])
+            and isinstance(v[2], str)
+            and v[2]
+            for v in doc["files"].values()
+        ),
+        "invalid_baseline",
+    )
     known = doc["files"]
     db = root / DB
     trigger = dbstamp(db)
@@ -420,11 +477,11 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
     require(DB in inventory, "library_unavailable")
     norm = {path_key(k): k for k in inventory}
     require(len(norm) == len(inventory), "ambiguous_paths")
-    pending = [
+    pending = {
         k
         for k, r in inventory.items()
         if k != DB and (k not in known or r.get("stamp") != known[k][0])
-    ]
+    }
     require(
         all(r.get("stamp") and not r.get("reason") for r in inventory.values()), "unsafe_source"
     )
@@ -448,24 +505,26 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
             refs, ids = dbrefs(prior) if pending else (set(), set())
         require(latest["md5"] in (known[DB][1], newmd), "database_conflict")
         if force:
-            cloud = remote_map(backend.full())
+            rows = backend.full()
+            cloud = remote_map(
+                rows, additions=(k for k in pending if k not in known and path_key(k) in refs)
+            )
             check_catalog(cloud, latest)
-            pending_keys = set(pending)
+            del rows
             for k, old in known.items():
-                # An upload may have succeeded without an acknowledgement.
-                # Its contents can change, but the recorded ID must still be present.
                 require(k in cloud and cloud[k]["id"] == old[2], "remote_drift")
-                if k != DB and k not in pending_keys:
-                    require(cloud[k]["md5"] == old[1], "remote_drift")
-            # Re-hash registered JSON nightly. PDF is checked on change or by explicit full verification.
-            for k in inventory:
-                if (
-                    k.endswith(".json")
-                    and k not in pending
-                    and k in known
-                    and digest(root / k) != known[k][1]
-                ):
-                    pending.append(k)
+                if k == DB:
+                    continue
+                # Recover a lost acknowledgement even for a same-stamp JSON
+                # edit. Only a registered file can be adopted during transfer.
+                local_digest = None
+                if k in inventory and k.lower().endswith(".json") and k not in pending:
+                    local_digest = digest(root / k)
+                    if local_digest != old[1]:
+                        pending.add(k)
+                if cloud[k]["md5"] != old[1]:
+                    require(k in pending and path_key(k) in refs, "remote_drift")
+                    require(cloud[k]["md5"] == (local_digest or digest(root / k)), "cloud_conflict")
             report["audit"] = True
             report["drive_only"] = len(cloud.keys() - known.keys())
         report["removed_local_retained"] = len(known.keys() - inventory.keys())
@@ -640,6 +699,9 @@ def main():
     except KeyboardInterrupt:
         print(json.dumps({"status": "held", "reason": "interrupted"}), file=sys.stderr)
         return 130
+    except (KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError):
+        print(json.dumps({"status": "held", "reason": "invalid_data"}), file=sys.stderr)
+        return 2
     except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         note = str(exc)
         if not re.fullmatch("[a-z0-9_]{1,70}", note):

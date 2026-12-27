@@ -19,6 +19,8 @@ DRIVE_ID = re.compile(r"[A-Za-z0-9_-]+")
 def call_json(exe, args):
     proc = subprocess.run(
         [exe, *args],
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         capture_output=True,
         timeout=300,
         check=False,

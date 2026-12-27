@@ -239,9 +239,17 @@ class Cases(unittest.TestCase):
         self.assertEqual(len(w.dbrefs(self.db)[1]), 3)
 
     def test_wal_snapshot_retained_after_interrupted_publication(self):
+        # Ensure the schema cookie and change counter differ from those a
+        # fresh SQLite backup assigns to the destination.
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("create table previous_schema(i integer)")
+            c.execute("insert into previous_schema values(1)")
+        self.runonce()
         with contextlib.closing(sqlite3.connect(self.db)) as c:
             c.execute("pragma journal_mode=wal")
             self.addrow(2)
+            c.execute("create table new_schema_revision(i text)")
+            c.commit()
             self.cloud.fail = w.DB
             with self.assertRaisesRegex(RuntimeError, "ack_lost"):
                 self.runonce()
@@ -250,8 +258,26 @@ class Cases(unittest.TestCase):
             self.assertEqual(w.digest(snapshot, "sha256"), w.digest(remote, "sha256"))
             c.execute("pragma wal_checkpoint(TRUNCATE)")
         self.cloud.fail = None
+        self.cloud.writes.clear()
+        check = self.runonce(audit=True)
+        self.assertEqual(check["upload"], 0)
+        self.assertEqual(check["adopted"], 2)
         self.assertEqual(self.runonce(audit=True)["upload"], 0)
+        self.assertFalse(self.cloud.writes)
         self.assertEqual(len(w.dbrefs(snapshot)[1]), 2)
+
+    def test_checkpoint_replay_requires_retained_copy_and_verified_digest(self):
+        latest = self.cloud.info(w.DB)
+        saved = self.state / "backups" / (latest["md5"] + ".db")
+        with tempfile.TemporaryDirectory() as temp:
+            snap = Path(temp) / "papers.db"
+            shutil.copyfile(self.db, snap)
+            for field, value in (("sha", None), ("sha", "0" * 64), ("bytes", 0), ("md5", "../x")):
+                self.assertIsNone(
+                    w.match_checkpoint_snapshot(self.state, snap, {**latest, field: value})
+                )
+            saved.write_bytes(b"bad")
+            self.assertIsNone(w.match_checkpoint_snapshot(self.state, snap, latest))
 
     def test_audit_recovers_ack_lost_on_edited_file(self):
         key = "literature/json/x1.json"

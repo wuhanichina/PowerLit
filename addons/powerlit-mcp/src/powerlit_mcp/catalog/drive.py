@@ -150,6 +150,32 @@ def snapshot(path, dst):
     return before, refs, ids
 
 
+def match_checkpoint_snapshot(state, snap, latest):
+    """A checkpoint can change SQLite header bytes without changing any records.
+
+    Re-run the same SQLite backup operation used for an active WAL, on the
+    isolated snapshot. Never infer equivalence by ignoring header fields.
+    """
+    md5 = latest["md5"]
+    sha = latest.get("sha")
+    if not sha or not re.fullmatch("[0-9a-f]{32}", md5):
+        return None
+    saved = state / "backups" / (md5 + ".db")
+    if not saved.is_file() or saved.is_symlink() or saved.stat().st_size != latest["bytes"]:
+        return None
+    replay = snap.with_name("checkpoint.db")
+    with (
+        contextlib.closing(
+            sqlite3.connect(snap.as_uri() + "?mode=ro&immutable=1", uri=True)
+        ) as src,
+        contextlib.closing(sqlite3.connect(replay)) as dst,
+    ):
+        src.backup(dst)
+    if digest(replay) == md5 and digest(replay, "sha256") == sha and digest(saved, "sha256") == sha:
+        return replay
+    return None
+
+
 class Drive:
     def __init__(self, p):
         self.exe = p["exe"]
@@ -501,6 +527,14 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
             require(not set(doc["ids"]) - ids, "catalog_removal_needs_review")
             require(not ((refs - set(norm)) - set(doc["missing"])), "registered_file_missing")
             newmd = digest(snap)
+            if (
+                not fresh[1]
+                and latest["md5"] != newmd
+                and (latest["md5"] != known[DB][1] or not revision)
+            ):
+                replay = match_checkpoint_snapshot(state, snap, latest)
+                if replay is not None:
+                    snap, newmd = replay, latest["md5"]
         else:
             newmd = known[DB][1]
             prior = state / "backups" / (newmd + ".db")

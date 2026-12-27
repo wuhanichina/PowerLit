@@ -84,15 +84,24 @@ class Queries(unittest.TestCase):
     def test_incremental_creation_checks_siblings_only_once(self):
         backend = drive.Drive(PROFILE)
         # No nightly inventory for this incremental batch.
-        names = [file("x", "e\u0301.json", "j"), folder("y", "OTHER", "j")]
+        names = [
+            file("x", "e\u0301.json", "j"),
+            folder("y", "OTHER", "j"),
+            file("z", "a/b.json", "j"),
+        ]
         with patch.object(backend, "run", return_value=json.dumps(names)) as run:
-            for name in ("\u00e9.json", "other"):
+            for name in ("\u00e9.json", "other", "a%2Fb.json"):
                 with self.assertRaisesRegex(ValueError, "remote_duplicate_or_unreadable"):
                     backend.check_new_name("j", name)
             backend.check_new_name("j", "new.json")
             with self.assertRaisesRegex(ValueError, "remote_duplicate_or_unreadable"):
                 backend.check_new_name("j", "New.json")
             self.assertEqual(run.call_count, 1)
+        with (
+            patch.object(backend, "run", return_value=json.dumps([names[1]])),
+            self.assertRaisesRegex(ValueError, "remote_duplicate_or_unreadable"),
+        ):
+            backend.find("j", "other")
 
     def test_create_alias_rejected_before_mkdir_or_copy(self):
         for name in ("chapter", "study.json"):
@@ -189,6 +198,11 @@ class Commands(unittest.TestCase):
             (0, b"incompleteSearch", "drive_incomplete_search"),
             (1, b"invalid_grant", "drive_auth"),
             (1, b"unexpected", "drive_backend_error"),
+            (
+                1,
+                b"fields=files%28id%29%2CnextPageToken%2CincompleteSearch: dial tcp failed",
+                "drive_backend_error",
+            ),
         ):
             with patch.object(subprocess, "Popen") as run:
                 child = run.return_value.__enter__.return_value

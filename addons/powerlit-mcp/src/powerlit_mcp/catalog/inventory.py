@@ -47,7 +47,7 @@ def run_drive(exe, args, timeout, *, stop=None):
     cmd = [exe, *args]
     # rclone reports incomplete Drive searches on stderr, even with status 0.
     # Keep remote credentials/configuration inherited, but not logging overrides.
-    redirect = {"RCLONE_SYSLOG", "RCLONE_QUIET", "RCLONE_VERBOSE"}
+    redirect = {"RCLONE_SYSLOG", "RCLONE_QUIET", "RCLONE_VERBOSE", "RCLONE_DUMP"}
     options = {
         "stdin": subprocess.DEVNULL,
         "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -66,7 +66,11 @@ def run_drive(exe, args, timeout, *, stop=None):
     diagnostics = (proc.stderr or b"").lower()
     if b"invalid_grant" in diagnostics:
         raise RuntimeError("drive_auth")
-    if b"search result incomplete" in diagnostics or b"incompletesearch" in diagnostics:
+    # A failing request can include the requested field name in its URL.
+    if b"search result incomplete" in diagnostics or (
+        not proc.returncode
+        and re.search(rb"(?:^|\s)incompletesearch(?=\s|$|[:=]\s*true\b)", diagnostics)
+    ):
         raise RuntimeError("drive_incomplete_search")
     if proc.returncode:
         op = args[0] if args and args[0] in ("backend", "copyto", "mkdir") else "command"
@@ -219,6 +223,15 @@ def _list_level(pool, stop, exe, endpoint, ids):
         yield batch, job.result()
 
 
+def drive_component(name):
+    """Use the same rendering for inventory paths and pre-creation collision checks."""
+    if not name or name in {".", ".."} or any(char in name for char in "/\\\x00"):
+        name = name.replace("%", "%25").replace("/", "%2F").replace("\\", "%5C")
+        name = name.replace("\x00", "%00") or "%00"
+        return {"..": "%2E%2E", ".": "%2E"}.get(name, name)
+    return name
+
+
 def drive_inventory(exe, endpoint, root_id):
     """List literal Drive names and IDs without dereferencing shortcut targets."""
     if not DRIVE_ID.fullmatch(root_id):
@@ -236,19 +249,12 @@ def drive_inventory(exe, endpoint, root_id):
                     if not parents:
                         raise RuntimeError("drive_unexpected_parent")
                     for parent in parents:
-                        name = entry["name"]
+                        name = drive_component(entry["name"])
                         object_id = entry["id"]
                         prefix = level[parent]
                         name_reason = None
-                        if (
-                            not name
-                            or name in {".", ".."}
-                            or any(char in name for char in "/\\\x00")
-                        ):
+                        if name != entry["name"]:
                             name_reason = "Drive name requires path translation"
-                            name = name.replace("%", "%25").replace("/", "%2F").replace("\\", "%5C")
-                            name = name.replace("\x00", "%00") or "%00"
-                            name = {"..": "%2E%2E", ".": "%2E"}.get(name, name)
                         path = f"{prefix}/{name}" if prefix else name
                         mime = entry.get("mimeType", "")
                         directory = mime == GOOGLE_FOLDER

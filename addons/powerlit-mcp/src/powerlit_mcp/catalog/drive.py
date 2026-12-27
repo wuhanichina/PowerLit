@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..source import path_key
-from .inventory import drive_inventory, local_inventory, query_rows, run_drive
+from .inventory import drive_component, drive_inventory, local_inventory, query_rows, run_drive
 from .util import exclusive
 
 DB = "literature/metadata/papers.db"
@@ -198,6 +198,8 @@ class Drive:
         if not found:
             return None
         value = found[0]
+        if value["name"] != name and path_key(drive_component(value["name"])) == path_key(name):
+            raise ValueError("remote_duplicate_or_unreadable")
         require(value["name"] == name and parent in value["parents"], "drive_target")
         return value
 
@@ -209,7 +211,7 @@ class Drive:
                 self.run("backend", "query", self.raw, f"trashed=false and '{parent}' in parents")
             )
             require(all(parent in row["parents"] for row in rows), "drive_target")
-            self.siblings[parent] = {path_key(row["name"]) for row in rows}
+            self.siblings[parent] = {path_key(drive_component(row["name"])) for row in rows}
         key = path_key(name)
         require(key not in self.siblings[parent], "remote_duplicate_or_unreadable")
         self.siblings[parent].add(key)
@@ -466,7 +468,7 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
     }
     force = audit or time.time() - doc["audit"] > 86400
     revision = trigger != doc["dbstamp"]
-    # The existing tool may use the same endpoint. Its host and Drive locks are held by main().
+    # task() holds the local lock. The destination must have a single writer.
     latest = backend.info(DB)
     require(latest and latest["id"] == known[DB][2], "drive_database_identity")
     inventory = {
@@ -576,11 +578,14 @@ def cycle(root, state, backend, identity, commit=False, audit=False, settle=60):
         )
         if revision or force:
             if newmd != known[DB][1]:
+                # Preserve the exact WAL-consistent bytes even if acknowledgement
+                # is lost and the live database changes before the next run.
+                if commit:
+                    keep_backup(snap, state, newmd)
                 fid, action = transfer(state, backend, DB, snap, newmd, known[DB], commit)
                 if action == "pending":
                     report["status"] = "pending"
                 else:
-                    keep_backup(snap, state, newmd)
                     known[DB] = [trigger[0], newmd, fid]
                     report["upload" if action == "published" else "adopted"] += 1
             if commit:

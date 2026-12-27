@@ -227,6 +227,8 @@ class Cases(unittest.TestCase):
             self.runonce()
         remote = self.cloud.root / w.DB
         before = w.digest(remote)
+        backup = self.state / "backups" / (before + ".db")
+        self.assertEqual(w.digest(backup, "sha256"), w.digest(remote, "sha256"))
         self.cloud.fail = None
         self.cloud.writes.clear()
         self.addrow(3)
@@ -235,6 +237,21 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.cloud.writes, [])
         self.assertEqual(w.digest(remote), before)
         self.assertEqual(len(w.dbrefs(self.db)[1]), 3)
+
+    def test_wal_snapshot_retained_after_interrupted_publication(self):
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            c.execute("pragma journal_mode=wal")
+            self.addrow(2)
+            self.cloud.fail = w.DB
+            with self.assertRaisesRegex(RuntimeError, "ack_lost"):
+                self.runonce()
+            remote = self.cloud.root / w.DB
+            snapshot = self.state / "backups" / (w.digest(remote) + ".db")
+            self.assertEqual(w.digest(snapshot, "sha256"), w.digest(remote, "sha256"))
+            c.execute("pragma wal_checkpoint(TRUNCATE)")
+        self.cloud.fail = None
+        self.assertEqual(self.runonce(audit=True)["upload"], 0)
+        self.assertEqual(len(w.dbrefs(snapshot)[1]), 2)
 
     def test_audit_recovers_ack_lost_on_edited_file(self):
         key = "literature/json/x1.json"

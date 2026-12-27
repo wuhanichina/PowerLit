@@ -47,6 +47,21 @@ def test_checkpoint_to_original(tmp_path):
     assert next(iter(confirmed["catalog"].values()))["availability"] == "ready"
     from unittest.mock import patch
 
+    # With a stable publication marker the local object cache must still heal.
+    original = state / "objects" / next(iter(confirmed["catalog"].values()))["object"]
+    saved = original.read_bytes()
+    manifest = (state / "projection.json").read_bytes()
+    original.unlink()
+    hidden = paper.rename(root / "json" / "moved.tmp")
+    with pytest.raises(FileNotFoundError):
+        prepare.project(root, checkpoint, state)
+    assert (state / "projection.json").read_bytes() == manifest
+    hidden.rename(paper)
+    assert prepare.project(root, checkpoint, state) == confirmed
+    assert original.read_bytes() == saved
+    with patch.object(prepare, "rows", side_effect=AssertionError("unnecessary rebuild")):
+        assert prepare.project(root, checkpoint, state) == confirmed
+
     record = list(next(prepare.rows(root / "metadata" / "papers.db", include_issue=True)))
     for idx, field, bad in [
         (-1, "issue", "1" * 129),

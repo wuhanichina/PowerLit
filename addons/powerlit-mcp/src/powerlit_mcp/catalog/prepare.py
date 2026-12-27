@@ -7,6 +7,7 @@ import collections
 import contextlib
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
@@ -185,10 +186,16 @@ def project(library, drive, state):
     need(checksum(db) == base["db_sha256"], "invalid snapshot")
     profile = state / "projection.json"
     previous = json.loads(profile.read_bytes()) if profile.exists() else {}
+    # A stable publication timestamp no longer forces a daily rebuild. Check
+    # the local cache in one directory pass, without opening every article.
+    with os.scandir(cache) as entries:
+        present = {e.name for e in entries if e.is_file(follow_symlinks=False)}
     if (
         previous.get("schema") == PROJECTION_SCHEMA
         and previous.get("db") == base["db_sha256"]
         and previous.get("published") == base["changed"]
+        and len(previous.get("catalog", {})) == base["rows"]
+        and all(row["object"] in present for row in previous["catalog"].values())
     ):
         return previous
     byname = {path_key(n): n for n in receipt if n.startswith("literature/json/")}
@@ -223,14 +230,16 @@ def project(library, drive, state):
         match = receipt[ref][1] if ref else ""
         sig = digest(canonical([meta, match]))
         old = previous.get("catalog", {}).get(pid)
-        if old and (cache / old["object"]).is_file() and _unchanged(old, sig, meta, authors, match):
+        if old and old["object"] in present and _unchanged(old, sig, meta, authors, match):
             catalog[pid] = old if old["sig"] == sig else old | {"byline_sig": sig}
         else:
             doc = article(library, pid, meta, doi, ref, match)
             data = canonical(doc)
             obj = digest(data)
-            if not (cache / obj).exists():
+            if obj not in present:
+                need(not (cache / obj).is_symlink(), "unexpected cache link")
                 atomic(cache / obj, data)
+                present.add(obj)
             catalog[pid] = {
                 "sig": sig,
                 "object": obj,

@@ -224,6 +224,27 @@ class Commands(unittest.TestCase):
             ):
                 inventory.call_json("rclone", ["backend", "query"])
 
+    def test_incomplete_flag_values(self):
+        with patch.object(subprocess, "Popen") as run:
+            child = run.return_value.__enter__.return_value
+            child.returncode = 0
+            for err in (
+                b'{"incompleteSearch":true}',
+                b"incompleteSearch = true",
+                b"incompleteSearch: TRUE",
+            ):
+                child.communicate.return_value = (b"null", err)
+                with self.assertRaisesRegex(RuntimeError, "drive_incomplete_search"):
+                    inventory.call_json(PROFILE["exe"], ["backend", "query"])
+            for err in (
+                b'{"incompleteSearch": false}',
+                b"incompleteSearch = false",
+                b"incompleteSearch: FALSE",
+                b"fields=items%2CincompleteSearch",
+            ):
+                child.communicate.return_value = (b"null", err)
+                self.assertEqual(inventory.call_json(PROFILE["exe"], ["backend", "query"]), [])
+
     def test_log_redirect_does_not_mask_incomplete_search(self):
         cmd = (
             "import os,sys; print('[]'); "

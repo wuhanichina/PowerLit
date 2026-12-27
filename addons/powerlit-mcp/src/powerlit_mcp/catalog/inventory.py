@@ -17,6 +17,10 @@ from pathlib import Path
 GOOGLE_FOLDER = "application/vnd.google-apps.folder"
 GOOGLE_MIME_PREFIX = "application/vnd.google-apps."
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]+")
+# A bare warning or explicit true, never a field set to false.
+INCOMPLETE_FLAG = re.compile(
+    rb'(?:^|[\s{,])"?incompletesearch"?' rb"(?:\s*[:=]\s*true\b|(?=\s|$)(?!\s*[:=]))"
+)
 
 
 def _process(cmd, options, timeout, stop):
@@ -68,8 +72,7 @@ def run_drive(exe, args, timeout, *, stop=None):
         raise RuntimeError("drive_auth")
     # A failing request can include the requested field name in its URL.
     if b"search result incomplete" in diagnostics or (
-        not proc.returncode
-        and re.search(rb"(?:^|\s)incompletesearch(?=\s|$|[:=]\s*true\b)", diagnostics)
+        not proc.returncode and INCOMPLETE_FLAG.search(diagnostics)
     ):
         raise RuntimeError("drive_incomplete_search")
     if proc.returncode:

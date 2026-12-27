@@ -36,5 +36,5 @@ OpenScholar/
 # OS/editor noise
 .DS_Store
 
-# Local peer settings and review records
+# Local AI settings and engineering review records
 /.local/peers/

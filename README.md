@@ -8,11 +8,11 @@
 
 **[PowerLit 设计纲领](VISION.md)** 持续记录项目的总体构想、关键设计取舍和有待研究实践检验的问题。维护方式见[Software-template-lite 2026.12.27](https://github.com/wuhanichina/Software-template-lite/commit/fa79a5db25a62adcb7be5ba2c7704b972002f3b1)。
 
-可选附加功能 [PowerLit MCP](addons/powerlit-mcp/README.md) 支持在本机通过命令行或 MCP 客户端检索解析原文、核对出处、查看 AI 分析与选编写作范例。附加包独立安装，使用独立索引。原有 PowerLit 的安装和运行方式保持不变。
-
 `PowerLit` 面向个人或小团队的电力系统文献管理场景，采用 `可信元数据 + 本地索引 + AI 深度整理` 的产品路线。`Crossref`、`OpenAlex`、`IEEE Xplore`、`Elsevier` 等来源提供可追溯题录，SQLite 维护本地研究资产，AI 将全文转化为 Obsidian 笔记、结构化分析和后续报告素材。
 
 项目的核心判断是：`文献事实由学术数据库与出版商元数据托底；AI 聚焦文本理解、知识组织和研究助理工作。` 这条路线让检索、入库、解析和分析都保持可追溯、可复核、可持续扩展。
+
+可选附加功能 [PowerLit MCP](addons/powerlit-mcp/README.md) 支持在本机通过命令行或 MCP 客户端检索解析原文、核对出处、查看 AI 分析与选编写作范例。附加包独立安装，使用独立索引。原有 PowerLit 的安装和运行方式保持不变。
 
 [项目初心](#项目初心) · [使用场景](#使用场景) · [同类项目参考](#同类项目参考) · [项目特色](#项目特色) · [五分钟上手](#五分钟上手) · [PowerLit 管理哪些材料](#powerlit-管理哪些材料) · [常见任务怎么做](#常见任务怎么做) · [推荐工作流](#推荐工作流) · [目录结构](#目录结构) · [配置说明](#配置说明) · [Web 与 API](#web-与-api) · [提交边界](#提交边界) · [版本说明](#版本说明)
 

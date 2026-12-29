@@ -79,31 +79,40 @@ def edition(db):
 
 def manifest(db, edition_id, rules):
     # Small autocommit reads. Never keep a shared SQLite lock for a complete inventory.
-    rows, after = [], 0
+    rows, after = [], None
     while True:
         need(edition(db) == edition_id, "stale_snapshot")
+        condition = "" if after is None else "WHERE rowid>?"
         batch = db.execute(
             "SELECT rowid,pid,version,doi,title,availability FROM papers "
-            "WHERE rowid>? ORDER BY rowid LIMIT 128",
-            (after,),
+            + condition
+            + " ORDER BY rowid LIMIT 128",
+            () if after is None else (after,),
         ).fetchall()
         if not batch:
             break
         for after, pid, ver, doi, title, state in batch:
-            need(
-                HEX.fullmatch(pid) and (HEX.fullmatch(ver) if state == "ready" else ver == ""),
-                "unavailable",
+            if pid in rules[0]:
+                continue
+            need(isinstance(pid, str) and HEX.fullmatch(pid), "unavailable")
+            if not allowed(pid, ver or "", rules):
+                continue
+            if state == "ready":
+                need(isinstance(ver, str) and HEX.fullmatch(ver), "unavailable")
+            else:
+                # Earlier projections can have NULL or a past edition here.
+                # Such entries can be enumerated, but have no readable version.
+                need(state in ("metadata_only", "needs_review", "local_only"), "unavailable")
+                ver = ""
+            rows.append(
+                {
+                    "paper_id": pid,
+                    "version": ver,
+                    "doi": doi or "",
+                    "title": title,
+                    "availability": state,
+                }
             )
-            if allowed(pid, ver, rules):
-                rows.append(
-                    {
-                        "paper_id": pid,
-                        "version": ver,
-                        "doi": doi or "",
-                        "title": title,
-                        "availability": state,
-                    }
-                )
         time.sleep(0.002)
     rows.sort(key=lambda r: r["paper_id"])
     checksum = digest("".join(r["paper_id"] + "\t" + r["version"] + "\n" for r in rows).encode())

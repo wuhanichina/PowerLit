@@ -211,3 +211,19 @@ def test_reject_at_transport(repo):
             hdr[HEADER] = tok
         status, body = dispatch(repo[0], PREFIX + name, hdr, io.BytesIO(payload), lambda _: None)
         assert status == expected and valid.encode() not in body
+
+
+def test_legacy_metadata_is_counted_but_never_readable(repo):
+    with contextlib.closing(sqlite3.connect(repo[4])) as db:
+        db.execute("update papers set rowid=-1, version=NULL where pid=?", (B,))
+        db.execute("update papers set version=NULL where pid=?", (D,))
+        db.execute(
+            "insert into papers values(?,?,?,?,?,NULL)", ("f" * 64, V, "", "legacy", "local_only")
+        )
+        db.commit()
+    status = call(repo)
+    assert (status["total"], status["readable_total"]) == (4, 2)
+    rows = call(repo, "papers", snapshot=status["snapshot"])["items"]
+    assert [r["version"] for r in rows] == [V, "", V, ""]
+    with pytest.raises(Problem):
+        call(repo, "read", snapshot=status["snapshot"], paper_id="f" * 64, version=V)

@@ -227,3 +227,49 @@ def test_legacy_metadata_is_counted_but_never_readable(repo):
     assert [r["version"] for r in rows] == [V, "", V, ""]
     with pytest.raises(Problem):
         call(repo, "read", snapshot=status["snapshot"], paper_id="f" * 64, version=V)
+
+
+def test_incomplete_publication_is_not_a_missing_article(repo):
+    snapshot = call(repo)["snapshot"]
+    with contextlib.closing(sqlite3.connect(repo[4])) as db:
+        db.execute("update publication set generation=NULL")
+        db.commit()
+    with pytest.raises(Problem, match="catalog_unavailable"):
+        call(repo, "read", snapshot=snapshot, paper_id=A, version=V)
+
+
+def test_do_not_cache_an_interrupted_scan(repo, monkeypatch):
+    from powerlit_mcp.catalog import swarm
+
+    invoked = 0
+    original = swarm.edition
+
+    def swap(db):
+        nonlocal invoked
+        invoked += 1
+        old = original(db)
+        if invoked == 3:
+            with contextlib.closing(sqlite3.connect(repo[4])) as writer:
+                writer.execute("UPDATE publication SET generation=?", ("b" * 32,))
+                writer.commit()
+        return old
+
+    monkeypatch.setattr(swarm, "edition", swap)
+    with pytest.raises(Problem, match="stale_snapshot"):
+        call(repo)
+    assert repo[0]._cache is None
+
+
+def test_no_ambiguous_authorization(repo):
+    grant = repo[2]
+    grant.write_bytes(b'{"enabled":false,' + grant.read_bytes()[1:])
+    with pytest.raises(Problem):
+        call(repo)
+
+
+def test_contended_catalog_allows_pinned_read(repo):
+    snapshot = call(repo)["snapshot"]
+    with repo[0]._lock:
+        with pytest.raises(Problem, match="catalog_unavailable"):
+            call(repo)
+        assert call(repo, "read", snapshot=snapshot, paper_id=A, version=V)["text"] == BODY

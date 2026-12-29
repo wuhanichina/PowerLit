@@ -18,6 +18,7 @@ from powerlit_mcp.source import canonical, digest
 from .continuous import MAX_CHARS, page
 from .ingest import HEX, unpack
 from .reader import need, source_snapshot
+from .server import unique
 
 PROJECT = "PowerLit-Swarm"
 API = "1.0"
@@ -73,7 +74,10 @@ def allowed(pid, ver, rules):
 
 def edition(db):
     row = db.execute("SELECT seq,head,generation,updated FROM publication WHERE id=1").fetchone()
-    need(row and GEN.fullmatch(row[2]), "unavailable")
+    need(
+        row and isinstance(row[2], str) and GEN.fullmatch(row[2]) and type(row[3]) in (int, float),
+        "catalog_unavailable",
+    )
     return tuple(row)
 
 
@@ -94,15 +98,17 @@ def manifest(db, edition_id, rules):
         for after, pid, ver, doi, title, state in batch:
             if pid in rules[0]:
                 continue
-            need(isinstance(pid, str) and HEX.fullmatch(pid), "unavailable")
+            need(isinstance(pid, str) and HEX.fullmatch(pid), "catalog_unavailable")
             if not allowed(pid, ver or "", rules):
                 continue
             if state == "ready":
-                need(isinstance(ver, str) and HEX.fullmatch(ver), "unavailable")
+                need(isinstance(ver, str) and HEX.fullmatch(ver), "catalog_unavailable")
             else:
                 # Earlier projections can have NULL or a past edition here.
                 # Such entries can be enumerated, but have no readable version.
-                need(state in ("metadata_only", "needs_review", "local_only"), "unavailable")
+                need(
+                    state in ("metadata_only", "needs_review", "local_only"), "catalog_unavailable"
+                )
                 ver = ""
             rows.append(
                 {
@@ -114,6 +120,7 @@ def manifest(db, edition_id, rules):
                 }
             )
         time.sleep(0.002)
+    need(edition(db) == edition_id, "stale_snapshot")
     rows.sort(key=lambda r: r["paper_id"])
     checksum = digest("".join(r["paper_id"] + "\t" + r["version"] + "\n" for r in rows).encode())
     return rows, checksum, sum(row["availability"] == "ready" for row in rows)
@@ -140,10 +147,13 @@ class Project:
 
     def inventory(self, db, rev, policy_rev, rules):
         key = rev, policy_rev
-        with self._lock:
+        need(self._lock.acquire(timeout=0.2), "catalog_unavailable")
+        try:
             if self._cache is None or self._cache[0] != key:
                 self._cache = key, manifest(db, rev, rules)
             return self._cache[1]
+        finally:
+            self._lock.release()
 
     def handle(self, operation, request, credential, record):
         gid = self.auth(credential)
@@ -226,7 +236,7 @@ class Project:
 
 def authenticate(path, token):
     need(isinstance(token, str) and TOKEN.fullmatch(token))
-    raw = json.loads(Path(path).read_bytes())
+    raw = json.loads(Path(path).read_bytes(), object_pairs_hook=unique)
     need(raw.get("project") == PROJECT and raw.get("scope") == "library:read")
     need(
         raw.get("enabled") is True and type(raw["expires"]) is int and raw["expires"] > time.time()

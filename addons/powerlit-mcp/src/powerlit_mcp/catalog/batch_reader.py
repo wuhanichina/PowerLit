@@ -62,12 +62,12 @@ def _listing(engine, db, scope, role, policy, snapshot):
     else:
         source = db.execute(
             query + "json_each(?) s CROSS JOIN papers p "
-            "ON p.pid=json_extract(s.value,'$[0]') AND p.version=json_extract(s.value,'$[1]')",
+            "ON p.pid=json_extract(s.value,'$[0]') AND coalesce(p.version,'')=json_extract(s.value,'$[1]')",
             (json.dumps(list(scope)),),
         )
     rows = []
     for row in source:
-        pid, ver = row["pid"], row["version"]
+        pid, ver = row["pid"], row["version"] or ""
         if not _visible(policy, role, pid, ver):
             continue
         readable = scope is None or scope[pid, ver]
@@ -75,6 +75,11 @@ def _listing(engine, db, scope, role, policy, snapshot):
             rule = policy["grants"].get(pid + ":" + ver, {})
             readable = readable and rule.get("read", (pid, ver) in engine.legacy) is True
         state = row["availability"]
+        if state == "ready":
+            need(ver, "catalog_unavailable")
+        else:
+            need(state in ("metadata_only", "needs_review", "local_only"), "catalog_unavailable")
+            ver = ""
         if state == "ready" and not readable:
             state = "local_only"
         rows.append(

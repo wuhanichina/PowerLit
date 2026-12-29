@@ -229,3 +229,33 @@ def test_cursor_arguments_and_adapter_integrity(library):
 
         with pytest.raises(ValueError):
             owner.call("read_papers", args, corrupted)
+
+
+def test_old_metadata_does_not_block_catalogue(library):
+    e = library
+    pid = "1" * 64
+    with e.db:
+        e.db.execute(
+            "INSERT INTO papers(pid,version,title,doi,availability) "
+            "VALUES(?,NULL,'legacy',NULL,'metadata_only')",
+            (pid,),
+        )
+        e.db.execute("UPDATE publication SET generation=?", ("3" * 32,))
+
+    def scope(x):
+        a = e.auth(x)
+        if x["project"]:
+            a["papers"].append({"paper_id": pid, "version": "", "read": False})
+        return a
+
+    for who, count in [(e.owner, 3), (e.student, 2)]:
+        call = query(e, who, scope)
+        result = owner.call("list_papers", {"snapshot": ""}, call)
+        assert result["total"] == count
+        assert result["readable_total"] == (2 if who is e.owner else 0)
+        row = next(x for x in result["items"] if x["paper_id"] == pid)
+        assert row["version"] == "" and row["availability"] == "metadata_only"
+        with pytest.raises(Problem):
+            owner.call(
+                "read_papers", {"papers": [ref(pid, e.ver)], "snapshot": result["snapshot"]}, call
+            )

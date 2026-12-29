@@ -201,7 +201,7 @@ def args_for(name, args):
     need(set(required) <= set(args) <= set(fields))
     if name == "list_papers":
         batch.validate_list(args.get("snapshot", ""), args.get("cursor", ""), args.get("limit", 50))
-        return dict(args)
+        return {k: v for k, v in args.items() if k != "snapshot" or v}
     if name == "read_papers":
         batch.validate_read(
             args["snapshot"], args["papers"], args.get("cursor", ""), args.get("limit", 16000)
@@ -468,7 +468,7 @@ def _batch_result(name, args, raw):
         rows, pos, total = raw["items"], raw["offset"], raw["total"]
         done, cursor = raw["done"], raw["next_cursor"]
         need(
-            re.fullmatch(HEX, snapshot) and args.get("snapshot", snapshot) == snapshot,
+            re.fullmatch(HEX, snapshot) and (args.get("snapshot") or snapshot) == snapshot,
             "stale_snapshot",
         )
         need(type(pos) is int and type(total) is int and 0 <= pos <= total, "invalid_evidence")

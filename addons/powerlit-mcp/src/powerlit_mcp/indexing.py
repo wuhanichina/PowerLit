@@ -110,8 +110,11 @@ def insert_paper(cursor, paper, counts, rowid):
             raise ValueError("empty artifact")
         if m.kind == "original":
             gaps.append(m.text[end:])
+            # A pre-extension replica writer can remove the material but leave its
+            # gaps behind. The unique materials token was already inserted above.
             cursor.execute(
-                "INSERT INTO original_gaps VALUES(?,?,?)",
+                "INSERT INTO original_gaps VALUES(?,?,?) ON CONFLICT(token) DO UPDATE SET "
+                "gaps=excluded.gaps, text_sha256=excluded.text_sha256",
                 (token, "".join(gaps), digest(m.text.encode())),
             )
         cursor.executemany("INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?)", rows)

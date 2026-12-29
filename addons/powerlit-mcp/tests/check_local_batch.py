@@ -11,7 +11,7 @@ import pytest
 from check_local import DOI, TEXT, write
 from oauth_helpers import GRID, HEAT, SHARED, setup
 
-from powerlit_mcp import batch, local_batch, oauth
+from powerlit_mcp import batch, local_batch, oauth, replica
 from powerlit_mcp.indexing import build, reader
 from powerlit_mcp.retrieval import Library
 from powerlit_mcp.source import digest
@@ -119,6 +119,39 @@ def test_old_replica_then_incremental_and_restore(config, tmp_path):
     sync(cfg)
     with reader(cfg) as (c, _):
         assert c.execute("SELECT count(*) FROM original_gaps").fetchone()[0] == 2
+
+
+def test_readd_after_legacy_replica_left_original_gaps(config, tmp_path, monkeypatch):
+    cfg = replace(config, outbox=tmp_path / "outbox", examples=None)
+    sync(cfg)
+    lib = Library(cfg)
+    old = lib.lookup("NoDoiMarker")[0]
+    with closing(sqlite3.connect(cfg.database)) as c, c:
+        row = c.execute("SELECT * FROM papers WHERE doi IS NULL").fetchone()
+        c.execute("DELETE FROM papers WHERE doi IS NULL")
+
+    forget = replica._forget
+
+    def legacy_forget(c, pid):
+        # Reproduce the previous writer, which did not know about original_gaps.
+        saved = c.execute(
+            "SELECT * FROM original_gaps WHERE token IN (SELECT token FROM materials WHERE pid=?)",
+            (pid,),
+        ).fetchall()
+        forget(c, pid)
+        c.executemany("INSERT INTO original_gaps VALUES(?,?,?)", saved)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(replica, "_forget", legacy_forget)
+        assert sync(cfg, confirm_deletes=True)["scan"]["deleted"] == 1
+    assert not lib.lookup("NoDoiMarker") and lib.list_papers()["total"] == 1
+    with closing(sqlite3.connect(cfg.database)) as c, c:
+        c.execute("INSERT INTO papers VALUES(?,?,?,?,?,?,?,?,?)", row)
+    assert sync(cfg)["reindexed"] == 1
+    assert lib.read(old["id"])[0]["text"] == old["text"]
+    listing = lib.list_papers()
+    result = lib.read_papers(listing["snapshot"], refs(listing["items"]))
+    assert {item["text"] for item in result["items"]} == {TEXT, old["text"]}
 
 
 def test_invalid_version_or_cursor_and_generation_change(config, monkeypatch):

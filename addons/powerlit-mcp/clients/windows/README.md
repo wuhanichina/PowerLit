@@ -32,7 +32,6 @@ python -I -B -S test_enroll.py
 
 凭据文件、服务地址、主机配置、授权记录和真实取文结果只留在各自受控环境。
 
-
 ## 网关约定和故障恢复
 
 令牌端点位于固定主机的 `/research/powerlit/oauth/token`，资源分别以 `/claude/mcp` 和 `/gemini/mcp` 结尾。成功响应必须包含与配置完全相同的 resource 和 scope，token_type 为 Bearer，expires_in 为 1 至 3600 的整数秒。访问令牌和刷新凭据分别使用 `placcess_` 与 `plrefresh_` 前缀，后接 43 个 URL 安全字符。每次成功刷新均须返回不同的新刷新凭据。客户端会在剩余时间不超过 150 秒时主动续期。正常使用应选择长于该阈值的访问期限。
@@ -40,3 +39,15 @@ python -I -B -S test_enroll.py
 Gemini 适配器要求无会话的 JSON 网关，调用响应使用 application/json，通知可以只返回 202。需要 SSE、会话标识或强制版本头的网关应先另行验证。客户端只隐藏本地异常，服务端也须保证协议错误不带凭据或内部信息。
 
 当设备处于 provisioning 或 pending，先由管理员在服务端按客户端核对签发状态。若已有授权，撤销这一条并确认失效；若不存在，确认没有进行中的交接。关闭这一客户端的占用进程，将失效状态文件移至私有隔离目录，再生成全新的授权。禁止用旧的加密备份覆盖当前有效状态。令牌端点明确拒绝后按同一流程处理。单条访问令牌提前失效时，受信任的本机管理程序可在确认状态仍为 active 后调用一次 `Device(name).access(rotate=True)`，不要打印返回值。
+
+
+排查时只显示状态字段和轮换次数。管理员在私有安装副本中导入 powerlit_device 后，可在本机运行以下片段。请勿输出完整状态对象。若认证辅助程序在刷新过程中被客户端限时终止，即使网络已恢复，也要先检查状态。
+
+~~~python
+for name in powerlit_device.NAMES:
+    client = powerlit_device.Device(name)
+    if client.file.is_file():
+        with powerlit_device.lock(name, client.directory):
+            state = client.load()
+        print(name, state["state"], state.get("rotations", 0))
+~~~

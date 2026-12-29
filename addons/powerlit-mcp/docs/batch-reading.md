@@ -28,6 +28,6 @@
 
 ## 独立的批读进程
 
-Linux 上可以将 `catalog.list_papers` 和 `read_papers` 单独路由到批读进程。用 `python -m powerlit_mcp.catalog.batch_service` 启动，按 [v2 目录授权协议](catalog.md)配置 `--socket`、`--callback`、`--database`、`--policy`、`--peer-user` 及可选的 `--editions` 核准版本清单。运行目录由服务管理器创建和清理。使用两个不同的非特权账户，套接字和授权回调分别核对对端身份。
+Linux 上可以将 `catalog.list_papers` 和 `read_papers` 单独路由到批读进程。用 `python -m powerlit_mcp.catalog.batch_service` 启动，按 [v2 目录授权协议](catalog.md)配置 `--socket`、`--callback`、`--database`、`--policy`、`--peer-user` 及可选的 `--editions` 核准版本清单。运行目录由服务管理器创建和清理。使用两个不同的非特权账户，套接字和授权回调分别核对对端身份。套接字权限为 0660，网关用户须属于该套接字的共享组并可进入其目录；回调目录也须允许阅读进程进入。不要把套接字放在共用可写目录。
 
-宿主从已验证的身份生成授权请求。每篇正文都要同时获得 `allow=true` 和 `read=true`，并与该篇的标识和版本对应。此约定同样适用于机主。任一字段缺失、不是布尔真值或交付前权限失效，整批停止。仅有题录权限不能读正文。授权回调与批读服务应按同一个协议版本发布，先检查宿主逐篇回调，再启用批读路由。
+宿主从已验证的身份生成授权请求。每篇正文都要同时获得 `allow=true` 和 `read=true`，并与该篇的标识和版本对应。此约定同样适用于机主。逐篇读取时，个人全库入口的 mode 必须为 all，课题入口必须为 subset。此要求同时适用于统一目录和独立批读进程。任一字段缺失、不是布尔真值或交付前权限失效，整批停止。仅有题录权限不能读正文。授权回调与批读服务应按同一个协议版本发布，先检查宿主逐篇回调，再启用批读路由。

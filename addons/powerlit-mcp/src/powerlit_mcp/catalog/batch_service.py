@@ -40,7 +40,7 @@ def main():
     import pwd
 
     uid = pwd.getpwnam(args.peer_user).pw_uid
-    need(uid != os.geteuid() and os.geteuid() != 0)
+    need(uid != os.geteuid() and uid != 0 and os.geteuid() != 0)
     need(args.socket.is_absolute() and args.callback.is_absolute())
     need(args.socket != args.callback and not os.path.lexists(args.socket))
     engine = BatchReader(args.database, args.editions, args.policy)

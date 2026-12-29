@@ -116,3 +116,23 @@ def test_lost_permission_stops_delivery(reader, revoke):
     with pytest.raises(Problem):
         request(e, callback, logs=events)
     assert checks == 2 and [event["tool"] for event in events] == ["catalog.list_papers"]
+
+
+@pytest.mark.parametrize("user, peer", [(1, 1), (1, 0), (0, 1)])
+def test_service_rejects_privileged_or_identical_peers(monkeypatch, user, peer, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from powerlit_mcp.catalog import batch_service as mod
+
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    monkeypatch.setattr(mod.os, "geteuid", lambda: user, raising=False)
+    account = SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=peer))
+    monkeypatch.setitem(sys.modules, "pwd", account)
+    argv = ["reader", "--peer-user", "demo"]
+    for key in ("socket", "callback", "database", "policy"):
+        argv.extend(["--" + key, str(tmp_path / key)])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(mod, "BatchReader", lambda *_: pytest.fail("unexpected catalogue access"))
+    with pytest.raises(Problem):
+        mod.main()

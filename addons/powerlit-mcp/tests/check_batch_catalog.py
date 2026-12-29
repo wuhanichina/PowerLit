@@ -295,3 +295,75 @@ def test_adapter_rejects_missing_continuation(library):
         owner.call("read_papers", args | {"snapshot": "0" * 64}, call)
     with pytest.raises(Problem, match="stale_cursor"):
         owner.call("read_papers", args | {"papers": [ref(e.peer, e.ver)]}, call)
+
+
+def test_initial_snapshot_schema_and_response_errors(library):
+    from jsonschema import ValidationError, validate
+
+    schemas = {t["name"]: t["inputSchema"] for t in owner.tools()}
+    for first in ({}, {"snapshot": ""}):
+        validate(first, schemas["list_papers"])
+        assert owner.call("list_papers", first, query(library))["total"] == 2
+    with pytest.raises(ValidationError):
+        validate(
+            {"snapshot": "", "papers": [ref(library.pid, library.ver)]}, schemas["read_papers"]
+        )
+    with pytest.raises(ValueError, match="response_too_large"):
+        owner.call("list_papers", {}, lambda _: {"ok": False, "error": "response_too_large"})
+
+
+def test_trusted_readers_keep_existing_scope(library):
+    e = library
+
+    def trusted(x):
+        return e.auth(x) | {"principal_role": "trusted_reader"}
+
+    call = query(e, auth=trusted)
+    for action, expected in [(None, 2), ("owner-only", 1), ("approve-read", 2), ("withdraw", 1)]:
+        if action:
+            e.set_policy(action)
+        before = call({"tool": "catalog.search", "query": "", "field": "metadata"})
+        after = owner.call("list_papers", {}, call)
+        assert len(before["items"]) == after["total"] == expected
+        assert {r["paper_id"] for r in before["items"]} == {r["paper_id"] for r in after["items"]}
+
+
+@pytest.mark.parametrize("role", ["student", "teacher"])
+def test_project_modes_and_limited_grants(library, role):
+    e = library
+    e.set_policy("approve-read")
+
+    def send(**options):
+        return query(e, e.student, lambda x: e.auth(x) | {"principal_role": role} | options)
+
+    assert owner.call("list_papers", {}, send(mode="none"))["total"] == 0
+    rows = [{"paper_id": e.pid, "version": e.ver, "read": False}]
+    meta = owner.call("list_papers", {}, send(papers=rows))
+    assert meta["total"] == 1 and meta["readable_total"] == 0
+    with pytest.raises(Problem, match="denied"):
+        owner.call(
+            "read_papers",
+            {"snapshot": meta["snapshot"], "papers": [ref(e.pid, e.ver)]},
+            send(papers=rows),
+        )
+    for opts in [{"filters": [{"query": "x"}]}, {"allowed_parts": [1]}]:
+        with pytest.raises(Problem, match="denied"):
+            owner.call("list_papers", {}, send(**opts))
+
+
+def test_many_short_paragraphs_no_holes(library):
+    e = library
+    body = ("x\n\n" * 2222) + "尾页"
+    e.send([e.record(e.pid, e.ver, body), e.record(e.peer, e.ver, body)])
+    call = query(e)
+    snap = owner.call("list_papers", {}, call)["snapshot"]
+    req = {"papers": [ref(e.pid, e.ver), ref(e.peer, e.ver)], "snapshot": snap, "limit": 65536}
+    text = {e.pid: "", e.peer: ""}
+    for _ in range(12):
+        res = owner.call("read_papers", req, call)
+        for part in res["items"]:
+            text[part["paper_id"]] += part["text"]
+        if res["done"]:
+            break
+        req["cursor"] = res["next_cursor"]
+    assert res["done"] and set(text.values()) == {"## Results\n\n" + body + "\n\n储能负荷"}

@@ -72,7 +72,7 @@ DEFS = {
             "Only ready editions support read_papers."
         ),
         {
-            "snapshot": SHA,
+            "snapshot": {"type": "string", "pattern": rf"^({HEX})?$"},
             "cursor": NEXT,
             "limit": {"type": "integer", "minimum": 1, "maximum": batch.MAX_PAGE, "default": 50},
         },
@@ -285,6 +285,7 @@ def verify_reply(raw, anchor=None):
                 "stale_cursor",
                 "stale_snapshot",
                 "catalog_unavailable",
+                "response_too_large",
                 "scope_changed",
                 "version_unavailable",
                 "statistics_timeout",

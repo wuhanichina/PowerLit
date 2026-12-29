@@ -206,3 +206,16 @@ def test_oauth_scope_and_inflight_revocation(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="authorization unavailable"):
         bob.read_papers(heat["snapshot"], refs(heat["items"]))
     assert session("alice-grid").list_papers()["total"] == 2
+
+
+def test_listing_cannot_be_changed_by_the_caller(config, monkeypatch):
+    from powerlit_mcp import local_batch
+
+    build(config)
+    lib = Library(config)
+    result = lib.list_papers(limit=1)
+    title = result["items"][0]["title"]
+    result["items"][0]["title"] = "stale metadata"
+    monkeypatch.setattr(local_batch, "_catalog", lambda *_: pytest.fail("rescanned same scope"))
+    assert lib.list_papers(limit=1)["items"][0]["title"] == title
+    assert lib.list_papers(result["snapshot"], result["next_cursor"])["done"]

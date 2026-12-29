@@ -105,6 +105,7 @@ class Library:
         self.cfg = cfg
         self.access = access
         self.recheck = recheck
+        self._batch_listing = None
 
     def list_papers(self, snapshot="", cursor="", limit=50):
         return local_batch.run(self, snapshot, cursor, limit)

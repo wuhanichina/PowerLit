@@ -91,7 +91,7 @@ def list_page(rows, snapshot, cursor, limit, key, *, summary=None):
         used += len(canonical(row)) + 1
         if used > MAX_BODY:
             break
-        items.append(row)
+        items.append(dict(row))
     end = offset + len(items)
     done = end == len(rows)
     check(done or items, "response_too_large")

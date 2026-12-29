@@ -133,7 +133,15 @@ def run(library, snapshot, cursor, limit, papers=None):
         if snapshot and snapshot != current:
             raise ValueError("stale_snapshot")
         if papers is None:
-            result = batch.list_page(_catalog(c, scope), current, cursor, limit, _KEY)
+            # Reuse only one visible listing per Library. The snapshot binds the
+            # active generation and the complete, freshly checked original scope.
+            saved = library._batch_listing
+            if saved is None or saved[0] != current:
+                rows = _catalog(c, scope)
+                saved = (current, rows, batch.inventory(rows))
+                if len(rows) <= 50000:
+                    library._batch_listing = saved
+            result = batch.list_page(saved[1], current, cursor, limit, _KEY, summary=saved[2])
         else:
             editions = _editions(c, scope, papers)
             result = batch.read_page(

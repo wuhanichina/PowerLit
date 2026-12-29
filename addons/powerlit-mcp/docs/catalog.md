@@ -69,6 +69,8 @@ SQLite 合并 WAL 后，原库与已上传快照的文件头可能不同。重�
 
 | 调用 | 内容 |
 |---|---|
+| `catalog.list_papers` | [批量读取](batch-reading.md)的目录页。个人入口使用 select，课题已选范围使用 catalog |
+| `read_papers` | 使用 read 逐篇授权。传 snapshot 及 1–8 个 paper_id 和 version 对。服务端核对整批后才返回正文 |
 | `catalog.search` | 按题名、作者、期刊、年份、DOI、文献标识检索，或选 field=fulltext 在正文中跨篇查找。结果只返回目录项，限制为每页 30 篇 |
 | `catalog.describe` | 指定 paper_id，必要时校验原文版本，返回题录及可用能力 |
 | `search` | 指定 paper_id、version、query 和可选章节、数量，返回原文与定位 |

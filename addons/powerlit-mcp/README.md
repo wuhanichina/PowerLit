@@ -1,4 +1,4 @@
-# PowerLit MCP 0.13.0
+# PowerLit MCP 0.14.0
 
 此附加包为 PowerLit 提供只读文献检索、原文定位、项目授权及版本复核。Python 依赖、配置和索引均独立于主程序。安装主程序时不会加载附加包。原文、AI 分析和写作范例分别检索。
 
@@ -6,9 +6,11 @@
 
 [全库目录、增量发布与权限](docs/catalog.md) 支持在题录与全文之间切换，按项目、成员和个人 AI 任务限定查询范围。桌面单机检索仍可独立使用。
 
-[个人文献库与多轮查证](docs/owner-library.md) 提供七个只读工具的适配接口、按版本补充作者署名的方法，以及跨论文、跨轮次的引文复核示例。
+[个人文献库与多轮查证](docs/owner-library.md) 提供九个只读工具的适配接口、按版本补充作者署名的方法，以及跨论文、跨轮次的引文复核示例。
 
 [M14 课题组试用和性能复测](docs/group-pilot.md) 说明可共享题录、来源许可、课题文献集合、指定片段委托和增量更新。试用功能需配合支持相应操作的工作台。
+
+[跨客户端批量读取](docs/batch-reading.md) 提供稳定的授权目录和多篇整文续读。按同一论文版本拼接各页，逐篇核对字符范围和全文摘要。
 
 ## 用合成文献试运行
 
@@ -17,6 +19,7 @@
 ```powershell
 uv sync --locked --python 3.13
 uv run --locked python examples/synthetic_library.py
+uv run --locked python examples/batch_reading.py
 uv run --locked pytest -q
 ```
 
@@ -88,6 +91,8 @@ $env:POWERLIT_MCP_TOKEN = & .\.venv\Scripts\python.exe -c "import secrets; print
 
 | 工具 | 用法 |
 |---|---|
+| `list_papers(snapshot, cursor, limit)` | 无关键词枚举获准题录，首次可不传参数 |
+| `read_papers(snapshot, papers, cursor, limit)` | 按顺序读 1–8 篇同批次原文，游标与论文顺序绑定 |
 | `search(query)` | 搜原文片段，名额不足时补充匹配题名的论文首片段。结果含 id、title、url |
 | `fetch(id)` | 返回一个原文结果项，含逐字文本和来源信息 |
 | `get_paper(identifier)` | 按 DOI 或 paper_id 取题录、材料版本和原文首片段 ID。题录可能尚无正文 |

@@ -2,11 +2,11 @@
 
 import logging
 import secrets
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
 from . import batch
@@ -32,9 +32,13 @@ class Items(BaseModel):
     items: list[Item]
 
 
+_ID = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+_Cursor = Annotated[str, Field(max_length=160)]
+
+
 class Edition(BaseModel, extra="forbid"):
-    paper_id: str
-    version: str
+    paper_id: _ID
+    version: _ID
 
 
 class _LocalMCP(FastMCP):
@@ -90,7 +94,11 @@ def make_server(library: Library, *, provider=None):
     )
 
     @mcp.tool(annotations=ro)
-    def list_papers(snapshot: str = "", cursor: str = "", limit: int = 50) -> dict[str, Any]:
+    def list_papers(
+        snapshot: Annotated[str, Field(pattern=r"^([0-9a-f]{64})?$")] = "",
+        cursor: _Cursor = "",
+        limit: Annotated[int, Field(ge=1, le=batch.MAX_PAGE)] = 50,
+    ) -> dict[str, Any]:
         """按 paper_id 列出获准题录。首次省略快照，续页传 snapshot 和 next_cursor。
         每页 1–200 篇。ready 可读原文，reindex_required 需重建索引或恢复副本。
         """
@@ -98,7 +106,10 @@ def make_server(library: Library, *, provider=None):
 
     @mcp.tool(annotations=ro)
     def read_papers(
-        snapshot: str, papers: list[Edition], cursor: str = "", limit: int = 16000
+        snapshot: _ID,
+        papers: Annotated[list[Edition], Field(min_length=1, max_length=batch.MAX_BATCH)],
+        cursor: _Cursor = "",
+        limit: Annotated[int, Field(ge=1, le=batch.MAX_CHARS)] = 16000,
     ) -> dict[str, Any]:
         """从 list_papers 选择 1–8 篇 ready 原文，按请求顺序连续读取，含参考文献。
         每次共 1–65536 字符。续读保留 snapshot 和 papers 顺序，传 next_cursor 至 done。

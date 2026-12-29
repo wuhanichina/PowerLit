@@ -167,7 +167,8 @@ def _run(engine, q, who, callback, log):
                 a = _approve(engine, callback, who, pid, ver, role)
                 approvals.append((pid, ver, a))
                 row = db.execute(
-                    "SELECT pid,version,title,authors,venue,year,doi,availability "
+                    "SELECT pid,version,title,coalesce(authors,'') AS authors,"
+                    "coalesce(venue,'') AS venue,year,doi,availability "
                     "FROM papers WHERE pid=? AND version=?",
                     (pid, ver),
                 ).fetchone()

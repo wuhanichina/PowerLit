@@ -259,3 +259,39 @@ def test_old_metadata_does_not_block_catalogue(library):
             owner.call(
                 "read_papers", {"papers": [ref(pid, e.ver)], "snapshot": result["snapshot"]}, call
             )
+
+
+def test_optional_metadata_does_not_change_read_permissions(library):
+    e = library
+    with e.db:
+        e.db.execute("UPDATE papers SET authors=NULL,venue=NULL WHERE pid=?", (e.pid,))
+    call = query(e)
+    snap = owner.call("list_papers", {}, call)["snapshot"]
+    assert owner.call("read_papers", {"papers": [ref(e.pid, e.ver)], "snapshot": snap}, call)[
+        "done"
+    ]
+
+
+def test_adapter_rejects_missing_continuation(library):
+    e = library
+    call = query(e)
+    args = {
+        "snapshot": owner.call("list_papers", {}, call)["snapshot"],
+        "papers": [ref(e.pid, e.ver)],
+        "limit": 2,
+    }
+    r = owner.call("read_papers", args, call)
+    args["cursor"] = r["next_cursor"]
+    later = owner.call("read_papers", args, call)
+    with pytest.raises(ValueError, match="invalid_evidence"):
+        owner.call(
+            "read_papers", args, lambda packet: call(packet | {"cursor": later["next_cursor"]})
+        )
+    with pytest.raises(ValueError, match="invalid_evidence"):
+        owner.call(
+            "read_papers", args, lambda packet: call(packet) | {"next_cursor": args["cursor"]}
+        )
+    with pytest.raises(Problem, match="stale_snapshot"):
+        owner.call("read_papers", args | {"snapshot": "0" * 64}, call)
+    with pytest.raises(Problem, match="stale_cursor"):
+        owner.call("read_papers", args | {"papers": [ref(e.peer, e.ver)]}, call)

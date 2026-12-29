@@ -461,6 +461,16 @@ def article(query, pid, ver, kind, fields, options, anchor=None):
     return rows, raw
 
 
+def _resume_position(cursor):
+    # HMAC verification belongs to the service. The host also checks that the
+    # received page starts and ends exactly where the two cursors indicate.
+    if not cursor:
+        return 0, 0
+    match = batch.CURSOR.fullmatch(cursor)
+    need(match, "invalid_evidence")
+    return tuple(map(int, match.groups()))
+
+
 def _batch_result(name, args, raw):
     """Check pagination, edition order and returned bytes at the adapter boundary."""
     try:
@@ -478,8 +488,11 @@ def _batch_result(name, args, raw):
         )
         need(done or batch.CURSOR.fullmatch(cursor), "invalid_evidence")
         need(pos + len(rows) <= total and (rows or (done and total == 0)), "invalid_evidence")
-        need(args.get("cursor") or pos == 0, "invalid_evidence")
+        expected_pos, expected_start = _resume_position(args.get("cursor", ""))
+        need(pos == expected_pos, "invalid_evidence")
+        continuation = pos + len(rows), 0
         if name == "list_papers":
+            need(expected_start == 0, "invalid_evidence")
             need(
                 done == (pos + len(rows) == total) and len(rows) <= args.get("limit", 50),
                 "invalid_evidence",
@@ -528,7 +541,7 @@ def _batch_result(name, args, raw):
                     and row["done"] is (end == row["total_chars"]),
                     "invalid_evidence",
                 )
-                need((not i and args.get("cursor")) or start == 0, "invalid_evidence")
+                need(start == (0 if i else expected_start), "invalid_evidence")
                 need(row["done"] or i == len(rows) - 1, "invalid_evidence")
                 need(
                     re.fullmatch(HEX, row["text_sha256"])
@@ -552,6 +565,10 @@ def _batch_result(name, args, raw):
                 need(not text[last - start :].strip(), "invalid_evidence")
                 remaining -= len(text)
             need(done == (pos + len(rows) == total and rows[-1]["done"]), "invalid_evidence")
+            if not rows[-1]["done"]:
+                continuation = pos + len(rows) - 1, rows[-1]["char_range"][1]
+        if not done:
+            need(_resume_position(cursor) == continuation, "invalid_evidence")
         return {k: v for k, v in raw.items() if k not in ("ok", "source_rev")}
     except (KeyError, TypeError, IndexError) as exc:
         raise ValueError("invalid_evidence") from exc

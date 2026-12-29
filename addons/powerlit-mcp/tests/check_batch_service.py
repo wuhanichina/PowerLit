@@ -136,3 +136,35 @@ def test_service_rejects_privileged_or_identical_peers(monkeypatch, user, peer, 
     monkeypatch.setattr(mod, "BatchReader", lambda *_: pytest.fail("unexpected catalogue access"))
     with pytest.raises(Problem):
         mod.main()
+
+
+def test_shorter_deadline_during_recheck(reader, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from powerlit_mcp.catalog import batch_reader
+
+    now = int(time.time())
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(batch_reader, "time", clock)
+    events = []
+    reads = []
+
+    def callback(q):
+        nonlocal now
+        answer = reader.auth(q)
+        if q["operation"] == "read":
+            reads.append(q["paper_id"])
+            if len(reads) == 3:
+                answer["expires_at"] = now + 1
+            elif len(reads) == 4:
+                now += 2
+        return answer
+
+    sender = query(reader, auth=callback, logs=events)
+    snapshot = owner.call("list_papers", {}, sender)["snapshot"]
+    refs = [ref(reader.pid, reader.ver), ref(reader.peer, reader.ver)]
+    with pytest.raises(Problem, match="scope_changed"):
+        owner.call("read_papers", {"snapshot": snapshot, "papers": refs}, sender)
+    assert reads == [reader.pid, reader.peer] * 2
+    assert [e["tool"] for e in events] == ["catalog.list_papers"]

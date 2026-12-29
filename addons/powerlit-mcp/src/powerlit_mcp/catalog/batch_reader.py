@@ -200,18 +200,22 @@ def _run(engine, q, who, callback, log):
         dict(result, ok=True, source_rev=source_rev, receipt=receipt, generation=gen, utc=utc)
     )
     need(len(raw) + 1 <= MAX_PAYLOAD, "unavailable")
+    # An earlier edition may expire while later editions are still being
+    # checked. Keep the deadlines from both rounds through final delivery.
+    deadlines = [auth["expires_at"]]
     for pid, ver, prior in approvals:
-        _same(prior, _approve(engine, callback, who, pid, ver, role))
+        current = _approve(engine, callback, who, pid, ver, role)
+        _same(prior, current)
+        deadlines.extend((prior["expires_at"], current["expires_at"]))
     final, latest = _catalog_scope(engine, callback, identity)
     _same(auth, final)
+    deadlines.append(final["expires_at"])
     need(scope == latest and engine.source()[1] == source_rev, "scope_changed")
     with contextlib.closing(engine.open()) as db:
         need(gen == _generation(db), "stale_snapshot")
-    need(
-        all(not a["expires_at"] or a["expires_at"] > time.time() for _, _, a in approvals),
-        "scope_changed",
-    )
     editions = [(r["paper_id"], r["version"]) for r in result["items"]]
+    now = time.time()
+    need(all(not deadline or deadline > now for deadline in deadlines), "scope_changed")
     log(
         dict(
             utc=utc,

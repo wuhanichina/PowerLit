@@ -1,21 +1,23 @@
 """A dedicated, read-only v1 JSON endpoint behind an authenticated Unix peer."""
 
 import argparse
+import contextlib
 import json
 import os
+import secrets
 import socket
 import socketserver
 import struct
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from powerlit_mcp.source import canonical
 
-from .reader import Problem
+from .ingest import HEX
+from .reader import Problem, source_snapshot
 from .server import unique
-from .swarm import Project, authenticate
+from .swarm import GEN, OPERATIONS, PROJECT, Project, authenticate, edition
 
 PREFIX = "/research/powerlit-swarm/v1/"
 HEADER = "X-PowerLit-Swarm"
@@ -28,37 +30,65 @@ ERRORS = {
 }
 
 
+def operation(path):
+    return next((op for op in OPERATIONS if path == PREFIX + op), "unknown")
+
+
+def failure(log, op, category, status, error):
+    # No exception text, input-derived paths, identities or request fields.
+    with contextlib.suppress(Exception):  # The response must survive a broken log sink.
+        log({"operation": op, "error": category, "event_id": secrets.token_hex(16)})
+    return status, canonical({"ok": False, "error": error})
+
+
+def read_body(headers, stream):
+    if len(headers.get_all("Content-Length", [])) != 1 or "Transfer-Encoding" in headers:
+        raise Problem("invalid")
+    n = headers["Content-Length"]
+    if not (n.isascii() and n.isdigit() and len(n) <= 4 and int(n) <= 4096):
+        raise Problem("invalid")
+    size = int(n)
+    raw = bytearray()
+    while len(raw) < size:
+        block = stream.read(size - len(raw))
+        if not block:
+            raise Problem("invalid")
+        raw.extend(block)
+    if len(raw) != size or size < 2:
+        raise Problem("invalid")
+    return raw
+
+
 def dispatch(engine, path, headers, stream, log):
-    if path not in {PREFIX + op for op in ("status", "papers", "read")}:
-        return 404, b'{"ok":false,"error":"unavailable"}'
-    if len(headers.get_all(HEADER, [])) != 1 or headers.get_all("Authorization", []):
-        return 401, b'{"ok":false,"error":"denied"}'
+    op = operation(path)
     try:
+        # Drain exactly one bounded request before rejecting its route or credentials.
+        # Clients can send the headers and body in separate writes to the Unix socket.
+        raw = read_body(headers, stream)
+        if op == "unknown":
+            raise Problem("unavailable")
         if (
-            len(headers.get_all("Content-Length", [])) != 1
-            or "Transfer-Encoding" in headers
-            or len(headers.get_all("Content-Type", [])) != 1
-            or headers.get_content_type() != "application/json"
+            len(headers.get_all(HEADER, [])) != 1
+            or "Authorization" in headers
+            or "Cookie" in headers
         ):
-            raise Problem("invalid")
-        n = headers["Content-Length"]
-        if not (n.isascii() and n.isdigit() and len(n) <= 4 and 2 <= int(n) <= 4096):
-            raise Problem("invalid")
-        raw = stream.read(int(n))
-        if len(raw) != int(n):
+            raise Problem("denied")
+        if len(headers.get_all("Content-Type", [])) != 1 or (
+            headers.get_content_type() != "application/json"
+        ):
             raise Problem("invalid")
         try:
             request = json.loads(raw.decode(), object_pairs_hook=unique)
         except (ValueError, RecursionError) as exc:
             raise Problem("invalid") from exc
-        return 200, engine.handle(path[len(PREFIX) :], request, headers[HEADER], log)
+        return 200, engine.handle(op, request, headers[HEADER], log)
     except Problem as exc:
         code = str(exc)
         if code not in ERRORS:
             code = "denied"
-        return ERRORS[code], canonical({"ok": False, "error": code})
+        return failure(log, op, code, ERRORS[code], code)
     except Exception:  # noqa: BLE001 - never echo an exception from protected input
-        return 503, b'{"ok":false,"error":"unavailable"}'
+        return failure(log, op, "internal", 503, "unavailable")
 
 
 def record(event):
@@ -70,7 +100,13 @@ class Request(BaseHTTPRequestHandler):
         pass
 
     def send_error(self, code, *args, **kwargs):
-        self.answer(405 if code == 501 else code, b'{"ok":false,"error":"invalid"}')
+        if code == 501:
+            if hasattr(self, "headers"):
+                with contextlib.suppress(Problem, OSError):
+                    read_body(self.headers, self.rfile)
+            code = 405
+        op = operation(getattr(self, "path", None))
+        self.answer(*failure(record, op, "method" if code == 405 else "invalid", code, "invalid"))
 
     def answer(self, code, data):
         self.close_connection = True
@@ -95,13 +131,36 @@ class LocalServer(
     request_queue_size = 24
 
     def verify_request(self, conn, _addr):
-        conn.settimeout(8)
-        cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        return struct.unpack("3i", cred)[1] == self.peer
+        try:
+            conn.settimeout(8)
+            cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            if struct.unpack("3i", cred)[1] == self.peer:
+                return True
+        except (OSError, struct.error):
+            pass
+        failure(record, "unknown", "peer", 401, "denied")
+        return False
 
     def process_request(self, conn, addr):
         if not self.slots.acquire(timeout=2):
-            self.shutdown_request(conn)
+            _, data = failure(record, "unknown", "busy", 503, "unavailable")
+            try:
+                # Discard only already-buffered input so the close does not reset
+                # a typical small HTTP exchange. Never wait for an overloaded peer.
+                conn.settimeout(0)
+                with contextlib.suppress(BlockingIOError):
+                    conn.recv(4096)
+                conn.settimeout(0.25)
+                conn.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\n"
+                    b"Content-Type: application/json\r\nCache-Control: private, no-store\r\n"
+                    + f"Content-Length: {len(data)}\r\n\r\n".encode()
+                    + data
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(conn)
             return
         try:
             super().process_request(conn, addr)
@@ -116,28 +175,59 @@ class LocalServer(
             self.slots.release()
 
     def handle_error(self, *_args):
-        print("transport error", file=sys.stderr, flush=True)
+        failure(record, "unknown", "transport", 503, "unavailable")
 
 
-def main():
+def configure(args):
+    """Resolve the Linux peer and validate all local inputs before binding."""
     import pwd
 
-    arg = argparse.ArgumentParser()
-    for p in ("database", "policy", "grant", "signer", "socket", "peer"):
-        arg.add_argument("--" + p, required=True)
-    args = arg.parse_args()
+    peer = pwd.getpwnam(args.peer).pw_uid
+    if not hasattr(socket, "SO_PEERCRED"):
+        raise ValueError("peer")
+    # systemd owns and cleans the private RuntimeDirectory between runs.
+    # Never unlink an existing endpoint, including a symlink or stale socket.
+    if os.path.lexists(args.socket):
+        raise ValueError("occupied")
+    grant = json.loads(Path(args.grant).read_bytes(), object_pairs_hook=unique)
+    if grant.get("enabled") is not False and not (
+        grant.get("enabled") is True
+        and grant.get("project") == PROJECT
+        and grant.get("scope") == "library:read"
+        and type(grant.get("expires")) is int
+        and GEN.fullmatch(grant["id"])
+        and HEX.fullmatch(grant["sha256"])
+    ):
+        raise ValueError("grant")
+    source_snapshot(Path(args.policy).read_bytes())
     project = Project(
         args.database,
         args.policy,
         lambda t: authenticate(args.grant, t),
         Path(args.signer).read_bytes(),
     )
-    os.umask(0o117)
-    with LocalServer(args.socket, Request) as srv:
-        srv.peer = pwd.getpwnam(args.peer).pw_uid
-        srv.slots = threading.BoundedSemaphore(3)
-        srv.engine = project
-        srv.serve_forever()
+    with contextlib.closing(project.connect()) as db:
+        edition(db)
+        db.execute("SELECT pid,version,doi,title,availability,packed FROM papers LIMIT 0")
+    return project, peer
+
+
+def main():
+    arg = argparse.ArgumentParser()
+    for p in ("database", "policy", "grant", "signer", "socket", "peer"):
+        arg.add_argument("--" + p, required=True)
+    args = arg.parse_args()
+    try:
+        project, peer = configure(args)
+        os.umask(0o117)
+        with LocalServer(args.socket, Request) as srv:
+            srv.peer = peer
+            srv.slots = threading.BoundedSemaphore(3)
+            srv.engine = project
+            srv.serve_forever()
+    except Exception:  # noqa: BLE001 - keep paths and account names out of startup logs.
+        failure(record, "unknown", "service", 503, "unavailable")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

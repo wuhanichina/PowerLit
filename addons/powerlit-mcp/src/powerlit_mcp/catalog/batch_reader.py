@@ -103,6 +103,8 @@ def _listing(engine, db, scope, role, policy, snapshot):
 
 def _approve(engine, callback, who, pid, ver, role):
     a = engine.authorize(callback, who, pid, ver)
+    # Match the scope of the catalogue that declared this edition readable.
+    need(a["mode"] == ("subset" if who["project"] else "all"))
     need(a["principal_role"] == role and a.get("read") is True)
     need(not a.get("filters") and a.get("allowed_parts") is None)
     return a

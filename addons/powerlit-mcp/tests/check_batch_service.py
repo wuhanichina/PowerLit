@@ -1,0 +1,118 @@
+"""The same affirmative authorization is required for every role and every page."""
+
+import json
+
+import pytest
+from check_batch_catalog import library, query, ref
+
+from powerlit_mcp.catalog import owner
+from powerlit_mcp.catalog.batch_service import BatchReader
+from powerlit_mcp.catalog.reader import Problem
+
+catalog_fixture = library
+
+
+@pytest.fixture
+def reader(catalog_fixture):
+    e = catalog_fixture
+    e.engine = BatchReader(e.root / "library.sqlite", None, e.policy)
+    return e
+
+
+def request(e, auth, who=None, logs=None):
+    sender = query(e, who=who, auth=auth, logs=logs)
+    page = owner.call("list_papers", {}, sender)
+    return owner.call(
+        "read_papers",
+        {
+            "snapshot": page["snapshot"],
+            "papers": [ref(e.pid, e.ver)],
+        },
+        sender,
+    )
+
+
+@pytest.mark.parametrize("role", ["owner", "trusted_reader", "teacher", "student"])
+@pytest.mark.parametrize("decision", ["yes", "absent", "false", "null", "nonboolean", "no_allow"])
+def test_same_decision_for_every_role(reader, role, decision):
+    e = reader
+    e.set_policy("approve-read")
+    who = e.owner if role in ("owner", "trusted_reader") else e.student
+
+    def authorize(q):
+        result = e.auth(q) | {"principal_role": role}
+        if q["operation"] == "read":
+            assert (q["paper_id"], q["version"]) == (e.pid, e.ver)
+            if decision == "absent":
+                result.pop("read")
+            elif decision == "no_allow":
+                result.pop("allow")
+            else:
+                result["read"] = {"yes": True, "false": False, "null": None, "nonboolean": 1}[
+                    decision
+                ]
+        return result
+
+    if decision == "yes":
+        assert request(e, authorize, who)["done"]
+    else:
+        with pytest.raises(Problem):
+            request(e, authorize, who)
+
+
+@pytest.mark.parametrize(
+    "tool", ["catalog.search", "catalog.describe", "fetch", "context", "submit"]
+)
+def test_no_other_tools(reader, tool):
+    with pytest.raises(Problem):
+        reader.call(
+            reader.owner | {"tool": tool}, lambda _: pytest.fail("unexpected authorization query")
+        )
+
+
+@pytest.mark.parametrize(
+    "denial",
+    [
+        {"allow": False},
+        {"allowed_parts": [1]},
+        {"principal_role": "trusted_reader"},
+        {"filters": [{}]},
+        {"mode": "subset"},
+    ],
+)
+def test_restricted_access(reader, denial):
+    def callback(q):
+        result = reader.auth(q)
+        if q["operation"] == "read":
+            result.update(denial)
+        return result
+
+    with pytest.raises(Problem):
+        request(reader, callback)
+
+
+@pytest.mark.parametrize("revoke", ["deny", "policy", "revision", "missing"])
+def test_lost_permission_stops_delivery(reader, revoke):
+    e = reader
+    checks = 0
+    events = []
+
+    def callback(q):
+        nonlocal checks
+        result = e.auth(q)
+        if q["operation"] == "read":
+            checks += 1
+            if checks == 2:
+                if revoke == "deny":
+                    result["read"] = False
+                elif revoke == "missing":
+                    result.pop("read")
+                elif revoke == "policy":
+                    e.policy.write_text(json.dumps({"withdrawn": [e.pid], "grants": {}}))
+                else:
+                    result["scope_rev"] = "changed"
+        return result
+
+    with pytest.raises(Problem):
+        request(e, callback, logs=events)
+    assert checks == 2 and [event["tool"] for event in events] == ["catalog.list_papers"]

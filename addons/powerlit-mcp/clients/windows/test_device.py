@@ -163,11 +163,50 @@ class Test(unittest.TestCase):
         self.g.send = retry
         assert self.g.exchange({"id": 5})["id"] == 5 and self.n == 1
 
+    def test_authorized_header_only_for_its_registered_resource(self):
+        import json
+        from io import StringIO
+
+        with (
+            patch.dict(
+                d.os.environ,
+                {"CLAUDE_CODE_MCP_SERVER_NAME": d.NAME, "CLAUDE_CODE_MCP_SERVER_URL": self.c.url},
+            ),
+            patch.object(d, "Device", return_value=self.c),
+            patch.object(d.sys, "stdout", new_callable=StringIO) as stream,
+        ):
+            d.headers()
+            assert json.loads(stream.getvalue()) == {"Authorization": "Bearer " + self.t}
+            with (
+                patch.dict(d.os.environ, {"CLAUDE_CODE_MCP_SERVER_URL": self.g.url}),
+                self.assertRaises(d.Unavailable),
+            ):
+                d.headers()
+
+    def test_503_stops_without_replay(self):
+        self.c.send = d.post
+        with (
+            patch.object(d.http.client, "HTTPSConnection") as connection,
+            patch.object(d.ssl, "create_default_context"),
+            patch.object(d, "require_host"),
+        ):
+            connection.return_value.getresponse.return_value.status = 503
+            for _ in range(2):
+                with self.assertRaises(d.Unavailable):
+                    self.c.access()
+            self.assertEqual(connection.return_value.request.call_count, 1)
+            self.assertEqual(self.c.load()["state"], "pending")
+
     def test_no_external(self):
-        with self.assertRaises(d.Unavailable):
-            d.post(d.BASE + "/mcp", b"", {})
-        with self.assertRaises(d.Unavailable):
-            d.post("untrusted", b"", {})
+        with (
+            patch.object(d, "require_host"),
+            patch.object(d.ssl, "create_default_context"),
+            patch.object(d.http.client, "HTTPSConnection") as transport,
+        ):
+            for addr in (d.BASE + "/mcp", "untrusted", d.resource("gemini") + "?other"):
+                with self.assertRaises(d.Unavailable):
+                    d.post(addr, b"", {})
+            transport.assert_not_called()
         with self.assertRaises(d.Unavailable):
             d.Device("other", self.dir)
         with (

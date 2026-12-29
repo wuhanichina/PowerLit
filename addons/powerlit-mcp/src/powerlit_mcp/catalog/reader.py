@@ -297,6 +297,7 @@ class Catalog:
         self._rules = None
         self._lock = threading.Lock()
         self._pages = OrderedDict()
+        self._batch_listing = None
         self._page_lock = threading.Lock()
 
     def source(self):
@@ -843,6 +844,10 @@ class Catalog:
         started = time.monotonic()
         who = context(q)
         tool = q["tool"]
+        if tool in ("catalog.list_papers", "read_papers"):
+            from .batch_reader import handle_batch
+
+            return handle_batch(self, q, who, callback, log)
         op = who["operation"]
         catalog = tool in ("catalog.search", "catalog.describe", "catalog.describe_many")
         need(

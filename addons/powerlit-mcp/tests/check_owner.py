@@ -42,7 +42,21 @@ class TestOwner(unittest.TestCase):
 
     def test_discovery(self):
         ts = m.tools()
-        self.assertEqual(len(ts), 7)
+        self.assertEqual(len(ts), 9)
+        self.assertEqual(
+            {x["name"] for x in ts},
+            {
+                "search",
+                "fetch",
+                "get_paper",
+                "evidence",
+                "context",
+                "issue_stats",
+                "library_status",
+                "list_papers",
+                "read_papers",
+            },
+        )
         self.assertTrue(
             all(
                 t["annotations"]["readOnlyHint"] and not t["annotations"]["openWorldHint"]

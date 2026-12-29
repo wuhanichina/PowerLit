@@ -10,7 +10,16 @@ from contextlib import closing
 from datetime import UTC, datetime
 
 from .chunker import terms
-from .indexing import KINDS, VERSION, activate, create, insert_paper, reader, validate_index
+from .indexing import (
+    KINDS,
+    VERSION,
+    activate,
+    create,
+    ensure_original_gaps,
+    insert_paper,
+    reader,
+    validate_index,
+)
 from .source import Material, Paper, canonical, digest
 from .transport import HEX, read_verified
 
@@ -48,6 +57,10 @@ def _forget(c, pid):
             [(i, terms(t)) for i, t in entries],
         )
         c.execute("DELETE FROM chunks WHERE rowid BETWEEN ? AND ?", bounds)
+    c.execute(
+        "DELETE FROM original_gaps WHERE token IN (SELECT token FROM materials WHERE pid=?)",
+        (pid,),
+    )
     for table in ("materials", "papers", "catalog"):
         c.execute(f"DELETE FROM {table} WHERE pid=?", (pid,))
 
@@ -124,6 +137,9 @@ def publish(cfg, batch, head, *, on_step, restore=False):
             if not old:
                 create(c)
                 c.execute("CREATE TABLE catalog(pid TEXT PRIMARY KEY,object_key TEXT,stats TEXT)")
+            else:
+                # Only updated originals gain gaps; restoring a replica also fills older rows.
+                ensure_original_gaps(c)
             with c:
                 counts, n = _apply(c, state, batch)
                 validate_index(c)

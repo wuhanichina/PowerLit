@@ -4,6 +4,7 @@ import secrets
 import socket
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import check_local
 import httpx
@@ -27,6 +28,8 @@ TOOLS = {
     "analysis",
     "examples",
     "library_status",
+    "list_papers",
+    "read_papers",
 }
 config_fixture = check_local.cfg
 
@@ -44,6 +47,17 @@ async def exercise(s):
     assert {x.name for x in tools} == TOOLS
     assert all(x.annotations.readOnlyHint and x.outputSchema for x in tools)
     assert (await call(s, "library_status"))["counts"]["original"] == 2
+    catalog = await call(s, "list_papers")
+    assert catalog["readable_total"] == 2
+    refs = [{k: item[k] for k in ("paper_id", "version")} for item in catalog["items"]]
+    args = {"papers": refs, "snapshot": catalog["snapshot"]}
+    result = await call(s, "read_papers", **args)
+    assert result["done"] and {i["text"] for i in result["items"]} == {
+        check_local.TEXT,
+        "NoDoiMarker and some text",
+    }
+    assert (await s.call_tool("read_papers", args | {"kind": "analysis"})).isError
+    assert (await s.call_tool("list_papers", {"limit": True})).isError
     title = await call(s, "get_paper", identifier=DOI)
     assert title["materials"][0]["kind"] == "original"
     hit = (await call(s, "search", query=HIT))["results"][0]
@@ -114,7 +128,11 @@ def test_stdio(config_fixture, tmp_path):
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "powerlit_mcp", "--config", str(path), "serve"],
-        env={"PYTHONUTF8": "1"},
+        env={
+            "PYTHONUTF8": "1",
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
     )
 
     async def run():

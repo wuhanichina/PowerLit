@@ -9,6 +9,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 from starlette.responses import JSONResponse
 
+from . import batch
 from .retrieval import Library
 
 
@@ -31,6 +32,35 @@ class Items(BaseModel):
     items: list[Item]
 
 
+class Edition(BaseModel, extra="forbid"):
+    paper_id: str
+    version: str
+
+
+class _LocalMCP(FastMCP):
+    async def list_tools(self):
+        tools = await super().list_tools()
+        for tool in tools:
+            if tool.name in ("list_papers", "read_papers"):
+                tool.inputSchema["additionalProperties"] = False
+        return tools
+
+    async def call_tool(self, name, arguments):
+        # FastMCP can drop extra arguments or coerce strings and booleans before
+        # invoking a function. Check the two batch tools on the original JSON.
+        if name in ("list_papers", "read_papers"):
+            if type(arguments) is not dict:
+                raise ValueError("invalid_request")
+            try:
+                if name == "list_papers":
+                    batch.validate_list(**({"snapshot": "", "cursor": "", "limit": 50} | arguments))
+                else:
+                    batch.validate_read(**({"cursor": "", "limit": 16000} | arguments))
+            except TypeError:
+                raise ValueError("invalid_request") from None
+        return await super().call_tool(name, arguments)
+
+
 def make_server(library: Library, *, provider=None):
     if library.cfg.access_db and provider is None:
         raise ValueError("this configuration requires OAuth")
@@ -40,7 +70,10 @@ def make_server(library: Library, *, provider=None):
             return Library(library.cfg, provider.access())
         return library
 
-    mcp = FastMCP(
+    # Access is derived from the active request at both ends of a batch operation.
+    batches = Library(library.cfg, recheck=provider.access) if provider is not None else library
+
+    mcp = _LocalMCP(
         "PowerLit Local",
         host="127.0.0.1",
         auth=provider.settings if provider else None,
@@ -55,6 +88,22 @@ def make_server(library: Library, *, provider=None):
     ro = ToolAnnotations(
         readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
     )
+
+    @mcp.tool(annotations=ro)
+    def list_papers(snapshot: str = "", cursor: str = "", limit: int = 50) -> dict[str, Any]:
+        """按 paper_id 列出获准题录。首次省略快照，续页传 snapshot 和 next_cursor。
+        每页 1–200 篇。ready 可读原文，reindex_required 需重建索引或恢复副本。
+        """
+        return batches.list_papers(snapshot, cursor, limit)
+
+    @mcp.tool(annotations=ro)
+    def read_papers(
+        snapshot: str, papers: list[Edition], cursor: str = "", limit: int = 16000
+    ) -> dict[str, Any]:
+        """从 list_papers 选择 1–8 篇 ready 原文，按请求顺序连续读取，含参考文献。
+        每次共 1–65536 字符。续读保留 snapshot 和 papers 顺序，传 next_cursor 至 done。
+        """
+        return batches.read_papers(snapshot, [p.model_dump() for p in papers], cursor, limit)
 
     @mcp.tool(annotations=ro)
     def search(query: str) -> Hits:

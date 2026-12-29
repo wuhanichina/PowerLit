@@ -28,8 +28,17 @@ CREATE VIRTUAL TABLE titles USING fts5(heading,content='');
 """
 
 
+def ensure_original_gaps(c):
+    # Optional v1 extension. Do not change VERSION: it is part of every fragment ID.
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS original_gaps(token TEXT PRIMARY KEY,"
+        "gaps TEXT NOT NULL, text_sha256 TEXT NOT NULL)"
+    )
+
+
 def create(c):
     c.executescript(SCHEMA)
+    ensure_original_gaps(c)
     for kind in KINDS:
         c.execute(f"CREATE VIRTUAL TABLE ft_{kind} USING fts5(terms,content='')")
 
@@ -85,14 +94,26 @@ def insert_paper(cursor, paper, counts, rowid):
         mid = cursor.lastrowid
         rows = []
         fts = []
+        gaps = []
+        end = 0
         for part in spans(m):
             rowid += 1
             rows.append((rowid, mid, *part))
             fts.append((rowid, terms(part[-1])))
+            if m.kind == "original":
+                # Only separators and trimmed text are absent from the old chunks.
+                gaps.append(m.text[end : part[3]])
+                end = part[4]
             if part[2] is not None:
                 counts["page_located_parts"] += 1
         if not rows:
             raise ValueError("empty artifact")
+        if m.kind == "original":
+            gaps.append(m.text[end:])
+            cursor.execute(
+                "INSERT INTO original_gaps VALUES(?,?,?)",
+                (token, "".join(gaps), digest(m.text.encode())),
+            )
         cursor.executemany("INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?)", rows)
         cursor.executemany(f"INSERT INTO ft_{m.kind}(rowid,terms) VALUES(?,?)", fts)
         cursor.execute("UPDATE materials SET parts=? WHERE mid=?", (len(rows), mid))

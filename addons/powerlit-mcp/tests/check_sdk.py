@@ -6,6 +6,7 @@ import secrets
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from check_transport import TOOLS
 from mcp import ClientSession
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
@@ -79,7 +80,14 @@ async def sdk_login(browser, store, policy, name):
         protocol = (await session.initialize()).protocolVersion
         status = await call(session, "library_status")
         tools = await session.list_tools()
-        assert len(tools.tools) == 8
+        assert {t.name for t in tools.tools} == TOOLS
+        catalog = await call(session, "list_papers")
+        ids = policy.access(name).allowed["original"]
+        assert [item["paper_id"] for item in catalog["items"]] == sorted(ids)
+        refs = [{k: item[k] for k in ("paper_id", "version")} for item in catalog["items"]]
+        page = await call(session, "read_papers", snapshot=catalog["snapshot"], papers=refs)
+        assert page["items"][0]["paper_id"] == refs[0]["paper_id"]
+        assert all(i["kind"] == "original" for i in page["items"])
     assert memory.tokens and memory.tokens.refresh_token
     assert (await login.revoke(memory.tokens.model_dump())).status_code == 200
     return {"protocol": protocol, "tools": len(tools.tools), "project": status["project"]}

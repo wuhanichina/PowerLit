@@ -8,6 +8,7 @@ import sqlite3
 import time
 from urllib.parse import quote
 
+from . import local_batch
 from .chunker import terms
 from .config import Config
 from .indexing import KINDS, reader
@@ -100,9 +101,18 @@ def _scope(doi, venue, year_from, year_to, section):
 
 
 class Library:
-    def __init__(self, cfg: Config, access: Access | None = None):
+    def __init__(self, cfg: Config, access: Access | None = None, *, recheck=None):
         self.cfg = cfg
         self.access = access
+        self.recheck = recheck
+
+    def list_papers(self, snapshot="", cursor="", limit=50):
+        return local_batch.run(self, snapshot, cursor, limit)
+
+    def read_papers(self, snapshot, papers, cursor="", limit=16000):
+        if papers is None:
+            raise ValueError("invalid_request")
+        return local_batch.run(self, snapshot, cursor, limit, papers)
 
     def status(self):
         with reader(self.cfg) as (c, manifest):

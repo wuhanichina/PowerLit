@@ -17,16 +17,18 @@ from powerlit_mcp.source import canonical
 from .ingest import HEX
 from .reader import Problem, source_snapshot
 from .server import unique
-from .swarm import GEN, OPERATIONS, PROJECT, Project, authenticate, edition
+from .swarm import GEN, OPERATIONS, PROJECT, Project, authenticate, edition, excluded
 
 PREFIX = "/research/powerlit-swarm/v1/"
 HEADER = "X-PowerLit-Swarm"
+_log_lock = threading.Lock()
 ERRORS = {
     "denied": 401,
     "invalid": 400,
     "stale_snapshot": 409,
     "stale_cursor": 409,
     "unavailable": 404,
+    "catalog_unavailable": 503,
 }
 
 
@@ -92,7 +94,8 @@ def dispatch(engine, path, headers, stream, log):
 
 
 def record(event):
-    print("SWARM " + canonical(event).decode(), flush=True)
+    with _log_lock:
+        print("SWARM " + canonical(event).decode(), flush=True)
 
 
 class Request(BaseHTTPRequestHandler):
@@ -178,6 +181,21 @@ class LocalServer(
         failure(record, "unknown", "transport", 503, "unavailable")
 
 
+def warm_inventory(project, db, policy, policy_rev):
+    """Validate the status timestamp and populate one stable inventory before bind."""
+    for attempt in range(2):
+        rev = edition(db)
+        int(rev[3])  # Same conversion as status.published_at.
+        try:
+            project.inventory(db, rev, policy_rev, excluded(policy))
+            if edition(db) != rev:
+                raise Problem("stale_snapshot")
+            return
+        except Problem as exc:
+            if attempt or str(exc) != "stale_snapshot":
+                raise
+
+
 def configure(args):
     """Resolve the Linux peer and validate all local inputs before binding."""
     import pwd
@@ -199,7 +217,7 @@ def configure(args):
         and HEX.fullmatch(grant["sha256"])
     ):
         raise ValueError("grant")
-    source_snapshot(Path(args.policy).read_bytes())
+    _, _, policy, policy_rev = source_snapshot(Path(args.policy).read_bytes())
     project = Project(
         args.database,
         args.policy,
@@ -207,8 +225,8 @@ def configure(args):
         Path(args.signer).read_bytes(),
     )
     with contextlib.closing(project.connect()) as db:
-        edition(db)
         db.execute("SELECT pid,version,doi,title,availability,packed FROM papers LIMIT 0")
+        warm_inventory(project, db, policy, policy_rev)
     return project, peer
 
 

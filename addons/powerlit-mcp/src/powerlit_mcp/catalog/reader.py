@@ -282,6 +282,12 @@ def issue_matcher(terms, check_time):
     return scan
 
 
+class _GrantScope(dict):
+    # Keep the earliest continuation expiry with cached rows. Cache lifetime
+    # is an independent performance limit, not an authorization deadline.
+    expires_at = 0
+
+
 class Catalog:
     def __init__(self, path, legacy, policy):
         self.path = Path(path)
@@ -473,7 +479,7 @@ class Catalog:
                 if found is not None:
                     self.remember(probe, deadline, found)
                     return found
-        keep = {}
+        keep = _GrantScope()
         page = a
         seen = set()
         while True:
@@ -493,7 +499,10 @@ class Catalog:
             need(cursor not in seen and len(seen) < 1000 and len(cursor) <= 256)
             seen.add(cursor)
             page = self.authorize(callback, ident, cursor=cursor)
-            deadline = min(deadline, page["expires_at"] or float("inf"))
+            expiry = page["expires_at"]
+            if expiry and (not keep.expires_at or expiry < keep.expires_at):
+                keep.expires_at = expiry
+            deadline = min(deadline, expiry or float("inf"))
             need(
                 page["scope_rev"] == a["scope_rev"]
                 and page["principal_role"] == a["principal_role"]

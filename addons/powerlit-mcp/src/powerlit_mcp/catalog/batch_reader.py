@@ -21,6 +21,9 @@ def _catalog_scope(engine, callback, identity):
     else:
         need(auth["mode"] == "all" and auth.get("read") is True and auth.get("allow", True) is True)
     scope = engine.grants(callback, identity, auth)
+    expiry = getattr(scope, "expires_at", 0)
+    if expiry and (not auth["expires_at"] or expiry < auth["expires_at"]):
+        auth = auth | {"expires_at": expiry}
     return auth, scope
 
 
@@ -201,7 +204,7 @@ def _run(engine, q, who, callback, log):
     )
     need(len(raw) + 1 <= MAX_PAYLOAD, "unavailable")
     # An earlier edition may expire while later editions are still being
-    # checked. Keep the deadlines from both rounds through final delivery.
+    # checked. Check both rounds immediately before recording the response.
     deadlines = [auth["expires_at"]]
     for pid, ver, prior in approvals:
         current = _approve(engine, callback, who, pid, ver, role)

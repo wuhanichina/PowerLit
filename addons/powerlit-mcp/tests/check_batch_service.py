@@ -140,19 +140,15 @@ def test_service_rejects_privileged_or_identical_peers(monkeypatch, user, peer, 
 
 def test_shorter_deadline_during_recheck(reader, monkeypatch):
     import time
-    from types import SimpleNamespace
-
-    from powerlit_mcp.catalog import batch_reader
 
     now = int(time.time())
-    clock = SimpleNamespace(time=lambda: now)
-    monkeypatch.setattr(batch_reader, "time", clock)
+    monkeypatch.setattr(time, "time", lambda: now)
     events = []
     reads = []
 
     def callback(q):
         nonlocal now
-        answer = reader.auth(q)
+        answer = reader.auth(q) | {"expires_at": 0}
         if q["operation"] == "read":
             reads.append(q["paper_id"])
             if len(reads) == 3:
@@ -168,3 +164,40 @@ def test_shorter_deadline_during_recheck(reader, monkeypatch):
         owner.call("read_papers", {"snapshot": snapshot, "papers": refs}, sender)
     assert reads == [reader.pid, reader.peer] * 2
     assert [e["tool"] for e in events] == ["catalog.list_papers"]
+
+
+@pytest.mark.parametrize("ttl", [0, 15])
+def test_earliest_grant_page_deadline(reader, monkeypatch, ttl):
+    import time
+
+    from powerlit_mcp.catalog import batch_reader
+
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def authorize(q):
+        rule = reader.auth(q) | {"expires_at": 0, "scope_cache_seconds": ttl}
+        if not q["cursor"]:
+            return rule | {"next_cursor": "second"}
+        return rule | {
+            "expires_at": now + 5,
+            "papers": [{"paper_id": reader.peer, "version": reader.ver, "read": False}],
+        }
+
+    events = []
+    send = query(reader, who=reader.student, auth=authorize, logs=events)
+    assert owner.call("list_papers", {}, send)["total"] == 2
+    original = batch_reader._generation
+    visits = 0
+
+    def generation(db):
+        nonlocal now, visits
+        visits += 1
+        if visits == 2:
+            now += 5
+        return original(db)
+
+    monkeypatch.setattr(batch_reader, "_generation", generation)
+    with pytest.raises(Problem, match="scope_changed"):
+        owner.call("list_papers", {}, send)
+    assert len(events) == 1

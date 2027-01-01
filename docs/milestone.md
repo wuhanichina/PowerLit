@@ -57,7 +57,7 @@ python -B docs/milestone.py review M3 --target origin/main --candidate feature/r
 python -B docs/milestone.py smoke --candidate RELEASE_SHA --tree TREE_ID -- python -B docs/replay_handoff.py
 ~~~
 
-- `check` 在临时克隆中试合并并运行指定命令。只运行可信的项目命令，临时目录隔离文件改动，命令仍具有当前用户权限。默认超时 900 秒，按预算用 `--timeout` 调整。`check` 和 `smoke` 超时后报告秒数，并终止本次命令及其子进程。手动中断或等待出错时也会先结束本次检查的进程，再传递原异常。Windows 使用独立作业对象，Linux 和 macOS 使用独立进程组。需要子模块、私有依赖或设备的项目使用既有隔离环境补测。缺少测试或未实际执行用例时记待验证。发给 02 前将合并结果在授权分支上固定，再核实文件树与输出的 `tree` 一致。
+- `check` 在临时克隆中试合并并运行指定命令。Windows 上先验证[子进程退出行为](acceptance.md#windows-进程检查)。只运行可信的项目命令，临时目录隔离文件改动，命令仍具有当前用户权限。默认超时 900 秒，按预算用 `--timeout` 调整。`check` 和 `smoke` 超时后报告秒数，并终止本次命令及其子进程。手动中断或等待出错时也会先结束本次检查的进程，再传递原异常。Windows 使用独立作业对象，Linux 和 macOS 使用独立进程组。需要子模块、私有依赖或设备的项目使用既有隔离环境补测。缺少测试或未实际执行用例时记待验证。发给 02 前将合并结果在授权分支上固定，再核实文件树与输出的 `tree` 一致。
 - `repair` 由 01 在每次开始修复前登记一次，使用稳定的问题名，同一候选不重复领取。可用 `--limit` 指定任务允许的次数。记录位于 Git 公共目录，跨工作树共享。本地记录不跨仓库或机器传递。换机器、云端或独立克隆先核对[交接记录](codex-dialogues.md)，累计次数不清零。新环境的 `--limit` 取该问题剩余额度与本阶段剩余可修复版本数的较小值。原环境沿用原上限，不能逐次减去同一笔消耗。
 - `review` 仅由本机 00 执行，直接发送指定的 UTF-8 标准输入。PowerShell 7 可用 `Get-Content -Raw -Encoding utf8 review.txt | python -B docs/milestone.py review M3 --target origin/main --candidate feature/reading --host codex --developers codex claude`。上例在已配置 Antigravity 且该方未参与本轮开发时选它，其他情况保留待审。按[同行讨论规则](discuss.md)使用已配置客户端和现有订阅。00 在 --developers 列全开发者和同模型别名，用 --prior 列出参与设计讨论或 02 验收的客户端。脚本排除主持方与开发者，优先选择未参与前述工作的客户端。仅在没有更独立人选时才考虑 --prior 名单。--peer 可在符合条件的范围内指定人选。恢复请求沿用原名单。同一里程碑同一候选只收一份回信。请在首次发送前核实完整名单，不切换客户端或改名重发。
 - `smoke` 用本次实际交付的完整提交号替换 `RELEASE_SHA`，用验收时记录的文件树编号替换 `TREE_ID`。先回读交付提交，勿把随后更新的分支尖端当成交付版本。若文件树不同，先查明差异。已确认的目标分支变更要复验受影响部分后再登记新编号，非预期差异按交付异常处理。线上服务另从真实部署入口核实版本和必要功能。

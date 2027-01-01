@@ -505,4 +505,4 @@ MIT License. See `LICENSE`.
 
 ## 里程碑交付检查
 
-工程协作采用 Software-template-lite 本机版 `2027.01.01`。从[当前状态](STATUS.md)和[项目知识目录](docs/index.md)进入，按 [PowerLit 协作规则](AGENTS.md)执行[里程碑检查](docs/milestone.md)。已冻结的任务按原约定完成。
+工程协作采用 [Software-template-lite 2027.01.01](https://github.com/wuhanichina/Software-template-lite/commit/deaefd2d7ff4041c016cd180ec7b19aac08ace5b)。从[当前状态](STATUS.md)和[项目知识目录](docs/index.md)进入，按 [PowerLit 协作规则](AGENTS.md)执行[里程碑检查](docs/milestone.md)。已冻结的任务按原约定完成。

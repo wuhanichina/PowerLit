@@ -23,6 +23,16 @@ uv run --locked python -m pytest tests
 uv run --locked python examples/batch_reading.py
 ```
 
+### Windows 进程检查
+
+在独立检出目录验证里程碑命令的超时与中断处理。选用与后续检查相同的 Python 解释器。先从根目录执行下列短测。
+
+```sh
+python -B -m unittest discover -s docs -p test_milestone.py -k test_timeout_tree -k test_windows_wait_interrupt
+```
+
+两项都应通过，且结束后子进程不能继续写入。在 Windows 上，部分 Microsoft Store Python 3.13 虚拟环境会把命令转交给作业对象以外的进程。出现延迟写入或目录占用时，先确认本轮子进程退出，再改用直接启动的解释器或独立安装的 Python 3.12 所建虚拟环境，复跑短测和完整检查。不要结束其他任务的进程。
+
 可重复判断的行为优先写成自动化测试。02 另按真实工作流程检查交互、视觉效果和保存结果。数据格式、配置或接口变更时，用旧版样例检查兼容性，涉及迁移时在副本上验证中断恢复与回退。
 
 ## 产品体验官的设计建议

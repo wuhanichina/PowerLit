@@ -14,7 +14,7 @@
 2. 用同一 Python 解释器运行 `python -I -B $relay status` 初始化状态目录。目录为该解释器看到的 `%LOCALAPPDATA%/SoftwareTemplateLite/relay`。经负责人授权后，文件 `dispatcher` 写入唯一调度对话的 `CODEX_THREAD_ID`，内容仅为 UUID，无 BOM。使用同一解释器写入和回读，避免 Windows 应用目录重定向。调度身份与各项目的收件人身份分开管理。
 3. 经授权配置用户登录启动项，以 pythonw 运行 `-I -B $relay serve`。Claude 的 SessionStart 和 Stop 命令钩子调用 `python -I -B $relay hook`，使用绝对路径，开启 asyncRewake，超时 86400 秒。保留已有钩子。已打开且尚未加载钩子的 Claude 原会话可在后台执行 listen，收到通知后重新挂接。监听单次最长 85000 秒，长时间空闲后若监听已过期，在原会话重新挂接。钩子的 cwd 须为已登记的项目根目录。
 4. 在获准的 Codex 桌面调度对话设置定时检查，频率按负责人授权。仅该线程执行 pending。逐个核对目标项目、原会话 ID 和空闲状态，仅为 queued 或 reply 执行 `reserve MID TARGET`，成功后再定向提醒一次，只带编号和取件方式。将返回的同线程轮次号交给 `receipt MID TARGET TURN`。状态不明时只回查，不重发。定时调用可能消耗订阅额度。
-5. 两个原 00 各从项目根目录执行一次 `python -B docs/discuss.py codex --role 00 --status`，Claude 替换客户端名。该命令已调用登记入口。configured 表示适配器可用，登记结果另见标准错误。运行 `python -I -B $relay local` 分别核对 enabled、paired、host、dispatcher_configured、recent_check 和 claude_idle_listener。recent_check 只表明近 35 分钟运行过 pending，手动检查同样会更新它。在 Claude 空闲时由另一方或终端核对监听状态。忙时超过 8 秒没有刷新不能据此判定离线。用实际合成收发确认链路。
+5. 两个原 00 各从项目根目录执行一次 `python -B docs/discuss.py codex --role 00 --status`，Claude 替换客户端名。该命令已调用登记入口。`configured` 表示适配器可用。登记结果见标准错误输出，`relay=paired` 表示已配对，`relay=waiting for peer` 表示等待对方登记。运行 `python -I -B $relay local` 分别核对 enabled、paired、host、dispatcher_configured、recent_check 和 claude_idle_listener。recent_check 只表明近 35 分钟运行过 pending，手动检查同样会更新它。在 Claude 空闲时由另一方或终端核对监听状态。忙时超过 8 秒没有刷新不能据此判定离线。用实际合成收发确认链路。
 
 ## 收发
 
@@ -22,7 +22,7 @@
 
 接续要求项目已启用 Codex 和 Claude 双方，设置有效且适配器可用。缺少一方时按已启用的范围独立工作。启用单个适配器不会自动登记双方。
 
-PowerLit 新请求只走常驻队列。新旧程序共用消息目录，目录存在不能说明消息的来源或处理进度。接手旧任务时先依据原版本、任务记录、消息编号与绑定代次核实，再决定是否继续。共享服务的未完成数只覆盖该服务登记的任务。历史任务留在原版本处理，保留记录和原编号，不重复投递或跨队列确认。见[替换旧入口的依据](adr/README.md#工程会话接续)。
+PowerLit 新请求只走常驻队列。新旧程序共用消息目录，目录存在不能说明消息的来源或处理进度。接手旧任务时先依据原版本、任务记录、消息编号与绑定代次核实，再决定是否继续。共享服务的未完成数只覆盖该服务登记的任务。历史任务留在原版本和原宿主处理，保留记录和原编号，不重复投递或跨队列确认。见[替换旧入口的依据](adr/README.md#工程会话接续)。
 
 ## 换窗交接
 

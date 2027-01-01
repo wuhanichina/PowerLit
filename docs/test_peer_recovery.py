@@ -27,6 +27,91 @@ class Recovery(unittest.TestCase):
         return d.exchange(self.box, "codex", ("antigravity",), text, base, text,
                           run=provider, topic="test", retry_uid=retry)
 
+    def test_partial_pair(self):
+        calls = []
+        def provider(client, peer, prompt):
+            calls.append(peer)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return {"answer": "reply " + peer}
+        def request(uid=None):
+            return d.exchange(self.box, "codex", ("claude", "antigravity"), "q", "a", "q",
+                              run=provider, topic="pair", retry_uid=uid)
+        with self.assertRaises(KeyboardInterrupt):
+            request()
+        thread, = (self.box / "rounds").iterdir()
+        self.assertIn("reply claude", d.read(self.box, thread.name)[0])
+        self.assertIn("--retry-unavailable", d.pending_status(thread))
+        self.assertTrue(request(thread.name)[1])
+        self.assertEqual(calls, ["claude", "antigravity", "antigravity"])
+        with self.assertRaises(ValueError):
+            request(thread.name)
+
+    def test_body_without_receipt(self):
+        uid = self.run_once()[0].splitlines()[0]
+        thread = self.box / "rounds" / uid
+        (thread / "done").unlink()
+        (thread / "antigravity.json").unlink()
+        (thread / "antigravity.md").write_text("saved answer", "utf8")
+        result, ok = d.read(self.box, uid)
+        self.assertFalse(ok)
+        self.assertNotIn("--retry-unavailable", result)
+        for phrase in ("saved answer", "回执", "模型", "校验", "--show"):
+            self.assertIn(phrase, result)
+        (thread / "done").touch()
+        result, ok = d.read(self.box, uid)
+        self.assertFalse(ok)
+        self.assertIn("--show", result)
+        with self.assertRaises(ValueError):
+            self.run_once(uid)
+
+    def test_empty_new_lock(self):
+        with patch.object(d, "request_lock", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_once()
+        slot, = (self.box / "topics").glob("*/1")
+        uid = slot.read_text("ascii")
+        lock = self.box / "locks" / uid
+        lock.parent.mkdir()
+        lock.touch()
+        thread = self.box / "rounds" / uid
+        self.assertFalse(thread.exists())
+        self.assertIn("尚未发送", d.read(self.box, uid)[0])
+        with d.request_lock(thread), self.assertRaisesRegex(ValueError, "仍在执行"):
+            self.run_once(uid)
+        self.run_once(uid)
+        with self.assertRaises(ValueError):
+            self.run_once(uid)
+        self.assertEqual(self.calls, 1)
+
+    def test_failure_before_done(self):
+        uid = self.run_once()[0].splitlines()[0]
+        thread = self.box / "rounds" / uid
+        (thread / "done").unlink()
+        original = json.loads((thread / "antigravity.json").read_text("utf8"))
+        self.assertTrue(self.run_once(uid)[1])
+        self.assertEqual(json.loads((thread / "manual-1/original.json").read_text("utf8")), original)
+        with self.assertRaises(ValueError):
+            self.run_once(uid)
+
+    def test_pair_without_done(self):
+        d.exchange(self.box, "codex", ("claude", "antigravity"), "q", "a", "q",
+                   run=lambda *args: {"answer": "saved"}, topic="pair")
+        thread, = (self.box / "rounds").iterdir()
+        (thread / "done").unlink()
+        message = d.pending_status(thread)
+        self.assertIn("--show", message)
+        self.assertNotIn("--retry-unavailable", message)
+
+    def test_before_question(self):
+        with patch.object(d, "publish", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_once()
+        thread, = (self.box / "rounds").iterdir()
+        self.assertTrue(d.interrupted(thread))
+        self.run_once(thread.name)
+        self.assertEqual(self.calls, 1)
+
     def test_manual(self):
         first, ok = self.run_once()
         uid = first.splitlines()[0]
@@ -55,12 +140,27 @@ class Recovery(unittest.TestCase):
             self.run_once(uid)
         (self.box/"paused").unlink()
         (slot/"done").unlink()
-        with self.assertRaises(ValueError):
+        with d.request_lock(slot), self.assertRaisesRegex(ValueError, "仍在执行"):
             self.run_once(uid)
         (slot/"done").touch()
         (slot/"antigravity.md").write_text("late", encoding="utf8")
         with self.assertRaises(ValueError):
             self.run_once(uid)
+        self.assertEqual(self.calls, 1)
+
+    def test_legacy_or_invalid_marker(self):
+        uid = self.run_once()[0].splitlines()[0]
+        thread = self.box / "rounds" / uid
+        (self.box / "locks" / uid).unlink()
+        for name in ("done", "antigravity.json"):
+            (thread / name).unlink()
+        for marker in (None, "", "invalid"):
+            if marker is not None:
+                (thread / "request.lock").write_text(marker, "ascii")
+            self.assertIn("核对原终端", d.read(self.box, uid)[0])
+            with self.assertRaisesRegex(ValueError, "仍在执行"):
+                self.run_once(uid)
+            self.assertFalse((thread / "manual-1").exists())
         self.assertEqual(self.calls, 1)
 
     def test_long_and_deadline(self):

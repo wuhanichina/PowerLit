@@ -1,5 +1,6 @@
 """On-demand local peer discussion; no daemon, automatic retries or account setup."""
 import argparse
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -43,6 +44,17 @@ def targets(sender, trigger):
 
 def git(*argv):
     return subprocess.check_output(["git", *argv], encoding="utf-8", timeout=15).strip()
+
+
+def default_target():
+    for ref in ("refs/heads/main", "refs/remotes/origin/HEAD", "refs/heads/master"):
+        if ref.endswith("/HEAD") and subprocess.run(
+                ["git", "symbolic-ref", "-q", ref], stdout=subprocess.DEVNULL).returncode:
+            continue
+        if not subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref + "^{commit}"],
+                              stdout=subprocess.DEVNULL).returncode:
+            return ref
+    raise ValueError("找不到本地 main、有效的 origin/HEAD 或本地 master，请先确认默认分支。未发送。")
 
 
 def location():
@@ -106,6 +118,101 @@ def configured(client, requested=()):
     return shared.is_absolute() and shared.is_file() and shared.resolve() == shared and shared != client
 
 
+# Prose needs a plausible value. Explicit assignments remain sensitive even
+# when the value is quoted, non-ASCII or on the following line.
+PROSE_VALUE = (
+    r"\s*(?:是|为|\bis\b)\s*(?:[:：=]\s*)?"
+    r"(?!(?:required|optional|not|never|hashed|encrypted|stored|used|set|reset|missing)"
+    r"(?=[.,;!?]?(?:$|\s)))"
+    r"(?!\d+\s*位以上|managed\s+by\b|None\s*:)(?=[!-~])"
+)
+FIELD = {
+    "口令": r"password|passwd|pwd|密码|口令",
+    "密钥": r"aws_secret_access_key|private_key|api[_-]?key|(?:client[_ -]?)?secret|密钥",
+    "令牌": r"(?:access[_ -]?)?token",
+}
+CREDENTIALS = {
+    "控制字符": r"\x00",
+    "私钥": r"-----BEGIN (?:PGP PRIVATE KEY BLOCK|(?:[A-Z0-9-]+ )*PRIVATE KEY)-----",
+    "AWS 访问密钥": r"(?:AKIA|ASIA)[A-Z0-9]{16}",
+    "Slack 令牌": r"xox[baprs]-[\w-]+",
+    "连接地址凭据": r"\b[a-z][\w+.-]*://[^/:\s@]*:[^/\s@]+@",
+    "密钥": r"sk-[\w-]{10,}|AIza[\w-]{30,}",
+    "令牌": (r"bearer\s|gh[pousr]_|github_pat_|glpat-[\w-]{20,}|authorization\s*:\s*basic\s+\S+"
+           r"|eyJ[\w-]+\.[\w-]+\.[\w-]+"),
+    "口令": r"(?:password|passwd|pwd|密码|口令)" + PROSE_VALUE,
+    "明文密钥": r"(?:(?:client[_ -]?)?secret|api[_-]?key|密钥)" + PROSE_VALUE,
+}
+TYPE = r"(?:str|string|bytes|int|bool|Optional\[(?:str|bytes|int|bool)\])"
+# A standalone .env value may look like an attribute or an unquoted index.
+ENV_ACCESS = (r"^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z_0-9]*)="
+              r"\w+(?:\.\w+|\[-?\w+\])+[ \t]*\r?$")
+
+
+def code_value(value):
+    # Only exempt recognizable expressions. Bare names can be real secrets.
+    import ast
+    import io
+    import tokenize
+    if re.match(r"(?:None|null)(?=\s*[,)}#]|\s*$)", value):
+        return True
+    if not re.match(r"[A-Za-z_(]", value):
+        return False
+    # An opening call followed only by a comment can continue on the next line.
+    if re.fullmatch(r"(?:await\s+)?[A-Za-z_]\w*(?:\.\w+)*\s*\(\s*#.*", value):
+        return True
+    try:
+        # Stop at the enclosing argument or dictionary boundary, never inside a string or call.
+        depth = 0
+        for token in tokenize.generate_tokens(io.StringIO(value).readline):
+            if token.type != tokenize.OP:
+                continue
+            if not depth and token.string in (",", ";", ")", "]", "}"):
+                value = value[:token.start[1]]
+                break
+            if token.string in "([{":
+                depth += 1
+            elif token.string in ")]}":
+                depth -= 1
+        expr = ast.parse(value, mode="eval").body
+        if isinstance(expr, ast.Await):
+            expr = expr.value
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+        return False
+    return isinstance(expr, (ast.Call, ast.Attribute, ast.Subscript))
+
+
+def check_credentials(text):
+    def reject(category, match):
+        line = text.count("\n", 0, match.start()) + 1
+        raise ValueError(f"第 {line} 行疑似含有{category}，未发送。")
+
+    for category, pattern in CREDENTIALS.items():
+        match = re.search(pattern, text, re.I | re.M)
+        if match:
+            reject(category, match)
+    for match in re.finditer(ENV_ACCESS, text, re.M):
+        for category, field in FIELD.items():
+            if re.search(field, match[1], re.I):
+                reject(category, match)
+    for category, field in FIELD.items():
+        pattern = rf"""(?:{field})["']?\s*([:=：])\s*"""
+        for match in re.finditer(pattern, text, re.I):
+            end = text.find("\n", match.end())
+            value = text[match.end():None if end < 0 else end].strip()
+            if match.group().startswith("口令：") and not re.match("[!-~]", value):
+                continue
+            if match[1] == ":":
+                annotation = re.match(TYPE + r"\s*(?=$|[,);=])", value)
+                if annotation:
+                    rest = value[annotation.end():]
+                    if not rest.startswith("="):
+                        continue
+                    value = rest[1:].strip()
+            if not code_value(value):
+                reject(category, match)
+
+
 def confirm(sender, trigger, question, *, role=None, invite=None):
     if role in ("02", "experience") or os.getenv("STUDIO_DISCUSSION_ACTIVE"):
         raise ValueError("Independent or nested session. Nothing sent.")
@@ -119,10 +226,9 @@ def confirm(sender, trigger, question, *, role=None, invite=None):
         peers = targets(sender, trigger)
     if not peers:
         raise ValueError("No explicit invitation or nested request. Nothing sent.")
-    if not question.strip() or re.search(
-        r"(?i)\x00|(?:password|api[_-]?key|access_token)\s*[:=]|-----BEGIN |sk-[\w-]{10,}|bearer\s|ghp_|github_pat_", question
-    ):
-        raise ValueError("Provide a nonempty question without credentials.")
+    if not question.strip():
+        raise ValueError("Provide a nonempty question.")
+    check_credentials(question)
     return peers
 
 
@@ -151,29 +257,108 @@ class ProviderFailure(RuntimeError):
         super().__init__(self.reason)
 
 
-def recover(box, thread, uid, sender, peers, baseline, question, topic, number):
-    # A terminal failure can be manually retried once. Never reopen active sends.
-    if len(peers) != 1 or not topic or (box / "paused").exists() or any(
+@contextmanager
+def request_lock(thread, *, create=False):
+    # The OS releases this lock on process exit, independently of PID reuse.
+    # New locks precede the round directory. Older rounds kept the lock inside.
+    path = thread.parent.parent / "locks" / thread.name
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    elif not path.exists():
+        path = thread / "request.lock"
+    if path.resolve() != path.absolute():
+        raise ValueError("Invalid request lock.")
+    with path.open("x+b" if create else "r+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if create:
+            stream.write(thread.name.encode("ascii"))
+            stream.flush()
+        else:
+            marker = stream.read()
+            before_round = path.name == thread.name and not marker and not thread.exists()
+            if not before_round and marker != thread.name.encode("ascii"):
+                raise ValueError("仍在执行或无法确认状态，请核对原终端，不重复发送。")
+        yield
+
+
+def interrupted(thread):
+    try:
+        with request_lock(thread):
+            return not any((thread / name).exists() for name in ("done", "manual-1"))
+    except (OSError, ValueError, ImportError):
+        return False
+
+
+def pending_status(thread):
+    question = thread / "question.md"
+    if question.is_file():
+        with question.open(encoding="utf8") as stream:
+            names = stream.readline().strip().partition(" → ")[2].partition(" · ")[0].split(", ")
+        if not set(names) <= set(PEERS):
+            return "无法确认受邀方，请核对原问题，不重发。"
+        if all((thread / (name + ".md")).is_file() for name in names):
+            return f"回信均已保存，无需也不能重发。请用 --show {thread.name} 查看。"
+    if (thread / "manual-1").exists():
+        return "已使用一次人工恢复，请核对原终端和回执，不再重发。"
+    if interrupted(thread):
+        if not question.exists():
+            return "写入问题前已中断，尚未发送。经负责人授权可用原命令追加 --retry-unavailable 原编号。"
+        return "发起进程已中断。经负责人授权可用原命令和原输入追加 --retry-unavailable 原编号，仅恢复缺少回信的请求。"
+    return "仍在执行或无法确认状态，请核对原终端、系统进程及适配器记录，不重复发送。"
+
+
+def recover(box, thread, peers, expected):
+    if (box / "paused").exists() or any(
             os.getenv(k) for k in ("STUDIO_DISCUSSION_ACTIVE", "CI", "GITHUB_ACTIONS")):
-        raise ValueError("Recovery requires one local 00 peer and an active topic.")
-    peer = peers[0]
-    stamp = thread / (peer + ".json")
-    if (not (thread / "done").is_file() or (thread / (peer + ".md")).exists()
-            or not stamp.is_file() or stamp.resolve() != stamp.absolute()):
-        raise ValueError("Missing, active or answered request. Nothing sent.")
-    record = json.loads(stamp.read_text("utf8"))
-    if record.get("status") != "unavailable" or record.get("target") != peer:
-        raise ValueError("Only a terminal unavailable receipt can be recovered.")
-    expected = f"{sender} → {peer} · {topic} · {number}\n{baseline}\n\n{question}\n"
-    if (thread / "question.md").read_text("utf8") != expected:
-        raise ValueError("Stored question differs. Nothing sent.")
+        raise ValueError("Recovery requires an active local 00 discussion.")
+    completed = (thread / "done").is_file()
+    question = thread / "question.md"
+    if question.exists():
+        if question.read_text("utf8") != expected:
+            raise ValueError("Stored question differs. Nothing sent.")
+    elif completed or not (box / "locks" / thread.name).is_file():
+        raise ValueError("Missing stored question. Nothing sent.")
+    records = {}
+    for peer in peers:
+        if (thread / (peer + ".md")).exists():
+            continue
+        stamp = thread / (peer + ".json")
+        if stamp.exists():
+            if stamp.resolve() != stamp.absolute():
+                raise ValueError("Check the original receipt. Nothing sent.")
+            record = json.loads(stamp.read_text("utf8"))
+            if record.get("status") != "unavailable" or record.get("target") != peer:
+                raise ValueError("Invalid failure receipt. Nothing sent.")
+        elif completed:
+            raise ValueError("Missing receipt. Nothing sent.")
+        else:
+            record = {"target": peer, "status": "unavailable", "reason": "interrupted"}
+        records[peer] = record
+    if not records:
+        raise ValueError("Replies already saved. Nothing sent.")
     slot = thread / "manual-1"
-    slot.mkdir()
-    publish(slot / "original.json", json.dumps(record, ensure_ascii=False))
-    if not (thread / "done").is_file() or (thread / (peer + ".md")).exists() or json.loads(
-            stamp.read_text("utf8")) != record:
-        raise ValueError("Request changed during recovery. Nothing sent.")
-    (thread / "done").unlink()
+    try:
+        slot.mkdir(parents=True)
+    except FileExistsError:
+        raise ValueError("Manual recovery already used. Nothing sent.") from None
+    original = records[peers[0]] if len(peers) == 1 else records
+    publish(slot / "original.json", json.dumps(original, ensure_ascii=False))
+    for name in [*records, "question", "done"]:
+        partial = thread / (name + ".part")
+        if partial.exists():
+            partial.rename(slot / partial.name)
+    if not question.exists():
+        publish(question, expected)
+    else:
+        print("对方可能已收到首次请求，人工恢复可能重复消耗一次用量。", file=sys.stderr, flush=True)
+    if completed:
+        (thread / "done").unlink()
+    return tuple(records)
 
 
 def call(client, peer, prompt):
@@ -203,7 +388,7 @@ def publish(path, text):
     os.replace(pending, path)
 
 
-def reserve(box, topic, number, uid):
+def reserve(box, topic, number, uid, *, retry=False):
     """One request per round across worktrees, including interrupted attempts."""
     if number not in (1, 2):
         raise ValueError("Only two discussion rounds are allowed.")
@@ -211,12 +396,16 @@ def reserve(box, topic, number, uid):
     folder = box / "topics" / key
     if not folder.resolve().is_relative_to(box.resolve()):
         raise ValueError("Invalid topic path.")
+    slot = folder / str(number)
+    if retry:
+        if not slot.is_file() or slot.read_text("ascii") != uid:
+            raise ValueError("Recovery requires the original topic and round.")
+        return
     folder.mkdir(parents=True, exist_ok=True)
     if number == 2:
         first = (folder / "1").read_text("ascii")
         if first == uid or not read(box, first)[1]:
             raise ValueError("Follow-up requires a completed first round and a new question.")
-    slot = folder / str(number)
     try:
         with slot.open("x", encoding="ascii") as f:
             f.write(uid)
@@ -226,28 +415,42 @@ def reserve(box, topic, number, uid):
 
 
 def exchange(box, sender, peers, question, baseline, prompt, run=call, *, topic=None, number=1, retry_uid=None):
-    import time
     # One ID per question; small group, one reply per invitee. Never forward a peer's reply.
     signature = json.dumps([baseline, sender, peers, prompt], ensure_ascii=False).encode()
     uid = hashlib.sha256(signature).hexdigest()[:24]
-    if retry_uid is not None and (uid != retry_uid or len(peers) != 1 or not topic):
+    if retry_uid is not None and (uid != retry_uid or not topic):
         raise ValueError("Recovery must match the original ID, version, peer and prompt.")
     if topic:
         if (box / "paused").exists():
             raise ValueError("Autonomous discussion paused.")
-        reserve(box, topic, number, uid)
+        reserve(box, topic, number, uid, retry=retry_uid is not None)
     thread = box / "rounds" / uid
     if not thread.resolve().is_relative_to(box.resolve()):
         raise ValueError("invalid local destination")
+    label = f" · {topic} · {number}" if topic else ""
+    expected = f"{sender} → {', '.join(peers)}{label}\n{baseline}\n\n{question}\n"
     if retry_uid is not None:
-        recover(box, thread, uid, sender, peers, baseline, question, topic, number)
-    else:
         try:
-            thread.mkdir(parents=True)
+            with request_lock(thread):
+                peers = recover(box, thread, peers, expected)
+        except OSError as exc:
+            raise ValueError(pending_status(thread)) from exc
+        send(box, thread, peers, prompt, run, topic, retry_uid)
+    else:
+        if thread.exists():
+            return read(box, uid)
+        try:
+            with request_lock(thread, create=True) if topic else nullcontext():
+                thread.mkdir(parents=True)
+                publish(thread / "question.md", expected)
+                send(box, thread, peers, prompt, run, topic, retry_uid)
         except FileExistsError:
             return read(box, uid)
-        label = f" · {topic} · {number}" if topic else ""
-        publish(thread / "question.md", f"{sender} → {', '.join(peers)}{label}\n{baseline}\n\n{question}\n")
+    return read(box, uid)
+
+
+def send(box, thread, peers, prompt, run, topic, retry_uid):
+    import time
     for peer in peers:
         started = time.monotonic()
         record = {"target": peer, "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -258,7 +461,7 @@ def exchange(box, sender, peers, question, baseline, prompt, run=call, *, topic=
             record["phases"] = timings(data)
             body = data["answer"].strip().replace("\r\n", "\n").replace("\r", "\n")
             record.update(status="ok", model=data.get("model"), sha256=hashlib.sha256(body.encode()).hexdigest())
-            for field in ("requested_effort", "model_source"):
+            for field in ("requested_effort", "model_source", "actual_effort"):
                 if isinstance(data.get(field), str):
                     record[field] = data[field]
             if data.get("warning"):
@@ -282,7 +485,6 @@ def exchange(box, sender, peers, question, baseline, prompt, run=call, *, topic=
             record["recovery"] = "manual-1"
         publish(thread / (peer + ".json"), json.dumps(record, ensure_ascii=False))
     publish(thread / "done", "complete")
-    return read(box, uid)
 
 
 def read(box, uid):
@@ -291,13 +493,20 @@ def read(box, uid):
     path = box / "rounds" / uid
     if not path.resolve().is_relative_to(box.resolve()):
         raise ValueError("invalid local path")
-    if not (path / "done").exists():
-        return uid + " · 尚无完整回信，请查原记录，不重复发送。", False
-    lines = [uid, (path / "question.md").read_text("utf8")]
-    ok = True
+    ok = (path / "done").is_file()
+    lines = [uid if ok else uid + " · " + pending_status(path)]
+    if (path / "question.md").is_file():
+        lines.append((path / "question.md").read_text("utf8"))
     for peer in PEERS:
         stamp = path / (peer + ".json")
         if not stamp.exists():
+            saved = path / (peer + ".md")
+            if saved.is_file():
+                if ok:
+                    lines[0] += " · " + pending_status(path)
+                lines.append(f"{peer} · 已保存回信，缺少回执，模型和校验信息不全，不重发。\n"
+                             + saved.read_text("utf8"))
+                ok = False
             continue
         receipt = json.loads(stamp.read_text("utf8"))
         if receipt["status"] != "ok":
@@ -341,6 +550,15 @@ def main():
         if not configured(client):
             print("unconfigured")
         else:
+            if (args.role=="00" and args.sender in ("codex","claude")
+                    and not os.getenv("STUDIO_DISCUSSION_ACTIVE")
+                    and not (box/"paused").exists() and not (box/"session-paused").exists()
+                    and (Path.cwd()/"docs/peer_start.py").is_file()):
+                from peer_start import start
+                try:
+                    print("relay="+start(args.sender),file=sys.stderr)
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    print("Session relay not attached. Existing binding retained.",file=sys.stderr)
             print("paused" if (box / "paused").exists() else "configured")
         return
     if args.pause or args.resume:
@@ -356,16 +574,23 @@ def main():
     if args.show:
         result, ok = read(box, args.show)
     elif args.recent:
-        for path in sorted((box / "rounds").glob("*/question.md"), key=lambda f: f.stat().st_mtime, reverse=True)[:10]:
-            print(path.parent.name, path.read_text("utf8").splitlines()[0])
+        questions = {p.parent.name: p for p in (box / "rounds").glob("*/question.md")}
+        for lock in (box / "locks").glob("*"):
+            if re.fullmatch("[0-9a-f]{24}", lock.name):
+                questions.setdefault(lock.name, lock)
+        for uid, path in sorted(questions.items(), key=lambda item: item[1].stat().st_mtime, reverse=True)[:10]:
+            print(uid, path.read_text("utf8").splitlines()[0] if path.name == "question.md"
+                  else pending_status(box / "rounds" / uid))
         return
     else:
-        question = (args.question if args.question is not None else sys.stdin.read()).strip()
+        question = args.question if args.question is not None else sys.stdin.read()
         topic = (args.topic or "").strip()
         if (args.invite is not None) != bool(topic) or (args.follow_up and not topic):
             p.error("Use --invite and --topic together for autonomous discussion.")
         peers = confirm(args.sender, args.trigger, question, role=args.role, invite=args.invite)
-        baseline = git("rev-parse", "--verify", "refs/heads/main")
+        check_credentials(topic)
+        question = question.strip()
+        baseline = git("rev-parse", "--verify", default_target())
         prompt = ("请作为独立同行，仅就以下问题用中文简短回答。给出依据、必要条件与可能的反例。"
                   "不执行操作，不读取其他资料，不调用工具，不联系其他模型。若题目有回传标记，请原样保留。\n\n" + question)
         if not args.send:

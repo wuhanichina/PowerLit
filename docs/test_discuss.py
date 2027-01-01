@@ -19,6 +19,96 @@ def environment(**changes):
 
 
 class Discussion(unittest.TestCase):
+    def test_github_tokens(self):
+        for kind in ("p", "o", "u", "s", "r"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "令牌"):
+                d.check_credentials("gh" + kind + "_" + "x" * 36)
+
+    def test_env_access_values(self):
+        for sample in ("password=hunter2.xyz", "password=Tr0ub4dor[3]",
+                       "  export DB_PASSWORD=hunter2.xyz", "SECRET_BACKUP=abc[3]",
+                       "TOKEN_V2=alpha.beta", "APP_API_KEY_1=data[key]"):
+            with self.subTest(sample=sample), self.assertRaisesRegex(ValueError, "第 2 行"):
+                d.check_credentials("intro\n" + sample + "\r\nend")
+        for sample in ("connect(password=config.password)", "    password=config.password,",
+                       "password = config.password", "self.token=identity['token']",
+                       'password=os.environ["DB_PASSWORD"]', "secret=os.urandom(32).hex()",
+                       "self.token=identity[3]", "HOST=example.org"):
+            with self.subTest(sample=sample):
+                d.check_credentials(sample)
+
+    def test_literal_credentials(self):
+        for sample in ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI", "PRIVATE_KEY=abc",
+                       "Authorization: Basic dXNlcjpwdw==",
+                       "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+                       "glpat-abcdefghijklmnopqrst", "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+                       "password=abc", '"token": "abc"', 'TOKEN="private"',
+                       'secret=abcdef', 'password: str = "abc"', 'token=\n"abc"'):
+            with self.subTest(sample=sample), self.assertRaises(ValueError):
+                d.check_credentials(sample)
+
+    def test_code_and_prose(self):
+        for sample in ("token = digest(encode(before))", "secret = (directory / 'hmac').read_bytes()",
+                       "secret=os.urandom(32).hex()", "self.token=identity['token']",
+                       "if secret is None:", "def event(self, n, secret=None, **extra):",
+                       "def login(password: str):", "password = input()",
+                       'password = os.environ["DB_PASSWORD"]', "密码是 8 位以上", "token: string",
+                       "secret is managed by the vault", '"私钥": r"-----BEGIN ",'):
+            with self.subTest(sample=sample):
+                d.check_credentials(sample)
+
+    def test_embedded_credentials(self):
+        for sample in ('client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])',
+                       "call(token=self.token)", "connect(user=u, password=cfg.password, port=1)",
+                       "f(secret=get_secret(), x=1)", "    api_key=os.getenv('K'),",
+                       'json = {"token": self.token}', "'token': data['token'],",
+                       "const token = process.env.TOKEN;", "token = await vault.read()",
+                       "password: string;", "token = digest(  # 调用跨行，参数在后续行",
+                       "f(token=digest('),', x), y=1)"):
+            with self.subTest(sample=sample):
+                d.check_credentials(sample)
+        for sample in ("call(token='abc')", 'f(x, password="hunter2", y=1)',
+                       "call(secret=abcdef)", '{"token": "abc", "x": f(1)}',
+                       "password='a', x=f(1)", "secret=abc, y=g()", "token='abc'  # f()",
+                       "password=hunter2 os.getenv()", "password=(hunter2)", "password=('hunter2')",
+                       "password=abc(def", "password=p@ss(1)", "token=await hunter2"):
+            with self.subTest(sample=sample), self.assertRaises(ValueError):
+                d.check_credentials(sample)
+
+    def test_private_key_headers(self):
+        for kind in ("PGP PRIVATE KEY BLOCK", "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY",
+                     "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "DSA PRIVATE KEY"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "私钥"):
+                d.check_credentials(f"-----BEGIN {kind}-----")
+        for kind in ("CERTIFICATE", "PUBLIC KEY", "PGP PUBLIC KEY BLOCK"):
+            with self.subTest(kind=kind):
+                d.check_credentials(f"-----BEGIN {kind}-----")
+
+    def test_credentials(self):
+        for sample, category in (
+                ("password is hunter2", "口令"), ("密码是 hunter2", "口令"),
+                ("passwd=hunter2", "口令"), ("pwd: hunter2", "口令"),
+                ("密码为 hunter2", "口令"), ("password is: hunter2", "口令"),
+                ("密钥是 abcdef123", "密钥"), ("secret is abcdef123", "密钥"),
+                ("AKIAIOSFODNN7EXAMPLE", "AWS"), ("secret=abcdef", "密钥"),
+                ("postgres://u:pw@h/db", "连接地址"), ("xoxb-1-2-abc", "Slack"),
+                ('{"client_secret":"abcdef"}', "密钥"), ('{"password":"abcdef"}', "口令"),
+                ("密码：abcdef", "口令"), ("口令是abcdef", "口令"), ("token: abcdef", "令牌"),
+                ("api_key=abcdef", "密钥"), ("bearer abcdef", "令牌"),
+                ("-----BEGIN PRIVATE KEY-----", "私钥"), ("github_pat_abcdef", "令牌")):
+            with self.subTest(sample=sample), self.assertRaisesRegex(ValueError, "第 2 行.*" + category) as err:
+                d.confirm("claude", "三方讨论", "intro\n" + sample)
+            self.assertNotIn(sample, str(err.exception))
+            self.assertNotRegex(str(err.exception), "hunter2|abcdef")
+        for text in ("密码重置流程怎么设计", "密码是否需要定期更换", "password is required",
+                     "密码是必填项吗", "口令是交接和沉淀两种", "这个口令是什么意思",
+                     "密码是不是要加密存储", "密码是用户自己设置的",
+                     "password is not stored in plain text", "password is optional",
+                     "password is hashed with bcrypt", "def login(token: str) -> None:",
+                     "token: Optional[str] = None", "本项目两个口令：沉淀、交接",
+                     "access token 的有效期取多久", "postgres://localhost/db"):
+            self.assertTrue(d.confirm("claude", "三方讨论", text))
+
     def test_senders_and_invitations(self):
         for role, default in (("codex","claude"), ("claude","codex"), ("antigravity","codex")):
             self.assertEqual(d.targets(role,"你们讨论一下"), (default,))
@@ -226,6 +316,14 @@ class Discussion(unittest.TestCase):
                     self.assertIn('offline-'+receiver,out)
                     self.assertEqual(out,sp([*cmd,sender,'--show',out.splitlines()[0]],main))
             host = [*cmd, "codex", "--role", "00"]
+            before = set((box / "rounds").iterdir())
+            with self.assertRaises(subprocess.CalledProcessError) as blocked:
+                sp([*host, "--invite", "claude", "--topic", "长文", "--send"], other,
+                   "\npassword is hunter2")
+            self.assertIn("第 2 行", blocked.exception.stderr)
+            self.assertNotIn("hunter2", blocked.exception.stderr)
+            self.assertEqual(set((box / "rounds").iterdir()), before)
+            self.assertFalse((box / "topics").exists())
             text = "中文代码 print(42) 🧪\n"*5000 + "END"
             long_cmd = [*host, "--invite", "claude", "--topic", "长文", "--send"]
             result = sp(long_cmd, other, "BEGIN"+text)

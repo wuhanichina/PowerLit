@@ -6,7 +6,7 @@
 
 [五分钟上手](#五分钟上手) · [推荐工作流](#推荐工作流)
 
-**[PowerLit 设计纲领](VISION.md)** 持续记录项目的总体构想、关键设计取舍和有待研究实践检验的问题。维护方式见[Software-template-lite 2026.12.27](https://github.com/wuhanichina/Software-template-lite/commit/fa79a5db25a62adcb7be5ba2c7704b972002f3b1)。
+**[PowerLit 设计纲领](VISION.md)** 持续记录项目的总体构想、关键设计取舍和有待研究实践检验的问题。见[纲领维护方法](VISION.md#如何维护纲领)。
 
 `PowerLit` 面向个人或小团队的电力系统文献管理场景，采用 `可信元数据 + 本地索引 + AI 深度整理` 的产品路线。`Crossref`、`OpenAlex`、`IEEE Xplore`、`Elsevier` 等来源提供可追溯题录，SQLite 维护本地研究资产，AI 将全文转化为 Obsidian 笔记、结构化分析和后续报告素材。
 
@@ -505,4 +505,4 @@ MIT License. See `LICENSE`.
 
 ## 里程碑交付检查
 
-里程碑检查机制选择性同步自 [Software-template-lite 2026.12.27](https://github.com/wuhanichina/Software-template-lite/commit/0d5b544b853ffc9016e9de27b3194ccac79be1e1)。 [本项目执行方式](docs/milestone.md)沿用现有分工，新任务默认启用，已冻结的任务按原约定完成。
+工程协作采用 Software-template-lite 本机版 `2027.01.01`。从[当前状态](STATUS.md)和[项目知识目录](docs/index.md)进入，按 [PowerLit 协作规则](AGENTS.md)执行[里程碑检查](docs/milestone.md)。已冻结的任务按原约定完成。

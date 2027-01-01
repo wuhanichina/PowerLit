@@ -1,5 +1,7 @@
 # Local secrets and machine-specific config
 .env
+.env.*
+!.env.example
 config/ai.yml
 
 # Local runtimes and dependency installs
@@ -35,6 +37,8 @@ OpenScholar/
 
 # OS/editor noise
 .DS_Store
+Thumbs.db
 
 # Local AI settings and engineering review records
 /.local/peers/
+/CLAUDE.local.md

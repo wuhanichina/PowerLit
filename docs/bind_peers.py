@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from discuss import PEERS, location, project_peers, shared_provider
+from discuss import PEERS, local_session, location, project_peers, shared_provider
 
 
 LAUNCHER = '''# software-template-lite shared provider v1
@@ -36,9 +36,11 @@ runpy.run_path(str(shared), run_name="__main__")
 
 def auto_bind(box):
     """Initialize only a new mailbox. Existing adapters and decisions take precedence."""
+    if not local_session():
+        return
     target = box / "provider.py"
     shared = shared_provider()
-    if (os.getenv("STUDIO_DISCUSSION_ACTIVE") or target.exists() or target.is_symlink()
+    if (target.exists() or target.is_symlink()
             or not shared.is_file() or shared.resolve() != shared):
         return
     if any((box / name).exists() for name in ("rounds", "topics")):
@@ -60,6 +62,8 @@ def auto_bind(box):
 
 
 def bind(box, replace=False):
+    if not local_session():
+        raise ValueError("Only local sessions can bind projects.")
     shared = shared_provider()
     if not shared.is_absolute() or not shared.is_file() or shared.resolve() != shared or shared.parent == box:
         raise ValueError("Install the approved per-user provider first.")
@@ -95,8 +99,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replace", action="store_true", help="Back up and replace an existing local entry")
     args = parser.parse_args()
-    if os.getenv("STUDIO_DISCUSSION_ACTIVE"):
-        parser.error("Invited peers cannot bind projects.")
+    if not local_session():
+        parser.error("Only local sessions can bind projects.")
     box = location()
     print(bind(box, args.replace))
 

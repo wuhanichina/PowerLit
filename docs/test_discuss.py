@@ -11,6 +11,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import discuss as d
 import bind_peers as binder
+import peer_start
 
 
 def environment(**changes):
@@ -19,6 +20,50 @@ def environment(**changes):
 
 
 class Discussion(unittest.TestCase):
+    def setUp(self):
+        # Emulate the initiating desktop only inside an isolated test home.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = environment(HOME=home.name, USERPROFILE=home.name, LOCALAPPDATA=home.name,
+                          CI="", GITHUB_ACTIONS="", STUDIO_DISCUSSION_ACTIVE="")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_local_only(self):
+        home = Path.home()
+        box = home / "project/.local/peers"
+        shared = d.shared_provider()
+        shared.parent.mkdir(parents=True)
+        shared.write_text("raise AssertionError('must not execute')", "utf8")
+        self.assertEqual(d.confirm("codex", "请claude复核", "review", role="01"), ("claude",))
+        for flag in ("CI", "GITHUB_ACTIONS", "STUDIO_DISCUSSION_ACTIVE"):
+            with self.subTest(flag=flag), environment(**{flag: "1"}):
+                binder.auto_bind(box)
+                with self.assertRaises(ValueError):
+                    binder.bind(box)
+                client = d.prepare(box, "00")
+                self.assertFalse(box.exists())
+                with patch.object(d, "location", side_effect=AssertionError("opened mailbox")):
+                    self.assertEqual(peer_start.start("codex"), "unavailable")
+                    for action in ("--status", "--send", "--pause", "--resume"):
+                        argv = ["discuss.py", "codex", "--role", "00", action]
+                        with patch.object(sys, "argv", argv), patch.object(sys, "stderr"), \
+                             patch.object(sys, "stdout") as out:
+                            if action == "--status":
+                                d.main()
+                                out.write.assert_any_call("unavailable")
+                            else:
+                                with self.assertRaises(SystemExit):
+                                    d.main()
+                with self.assertRaises(ValueError):
+                    d.confirm("codex", "请claude复核", "review", role="01")
+                with patch.object(d.subprocess, "run", side_effect=AssertionError("started peer")):
+                    with self.assertRaises(ValueError):
+                        d.call(client, "claude", "review")
+                    with self.assertRaises(ValueError):
+                        d.exchange(box, "codex", ("claude",), "q", "base", "prompt")
+                self.assertFalse(box.exists())
+
     def test_github_tokens(self):
         for kind in ("p", "o", "u", "s", "r"):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "令牌"):

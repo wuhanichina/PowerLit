@@ -14,6 +14,10 @@ PEERS = ("codex", "claude", "antigravity")
 DEFAULT = {"codex": "claude", "claude": "codex", "antigravity": "codex"}
 
 
+def local_session():
+    return not any(os.getenv(k) for k in ("CI", "GITHUB_ACTIONS", "STUDIO_DISCUSSION_ACTIVE"))
+
+
 def targets(sender, trigger):
     """Use only an invitation from this user turn. Never scan a transcript."""
     q = re.sub(r"[\s!！。，,?？、:：]+", "", trigger.casefold())
@@ -96,7 +100,7 @@ def project_peers(box):
 
 def prepare(box, role):
     client = box / "provider.py"
-    if role in (None, "00") and not client.exists() and not os.getenv("STUDIO_DISCUSSION_ACTIVE"):
+    if local_session() and role in (None, "00") and not client.exists():
         from bind_peers import auto_bind
         auto_bind(box)
     return client
@@ -214,7 +218,7 @@ def check_credentials(text):
 
 
 def confirm(sender, trigger, question, *, role=None, invite=None):
-    if role in ("02", "experience") or os.getenv("STUDIO_DISCUSSION_ACTIVE"):
+    if role in ("02", "experience") or not local_session():
         raise ValueError("Independent or nested session. Nothing sent.")
     if invite is not None:
         chosen = invite.split(",")
@@ -313,8 +317,7 @@ def pending_status(thread):
 
 
 def recover(box, thread, peers, expected):
-    if (box / "paused").exists() or any(
-            os.getenv(k) for k in ("STUDIO_DISCUSSION_ACTIVE", "CI", "GITHUB_ACTIONS")):
+    if not local_session() or (box / "paused").exists():
         raise ValueError("Recovery requires an active local 00 discussion.")
     completed = (thread / "done").is_file()
     question = thread / "question.md"
@@ -363,6 +366,8 @@ def recover(box, thread, peers, expected):
 
 def call(client, peer, prompt):
     """Machine-specific transport. No executable or file name comes from a message."""
+    if not local_session():
+        raise ValueError("Local discussion only. Nothing sent.")
     env = dict(os.environ, STUDIO_DISCUSSION_ACTIVE="1", PYTHONUTF8="1")
     p = subprocess.run([sys.executable, "-I", "-B", str(client), peer],
                        input=prompt, encoding="utf8", env=env, cwd=client.parent,
@@ -416,6 +421,8 @@ def reserve(box, topic, number, uid, *, retry=False):
 
 def exchange(box, sender, peers, question, baseline, prompt, run=call, *, topic=None, number=1, retry_uid=None):
     # One ID per question; small group, one reply per invitee. Never forward a peer's reply.
+    if not local_session():
+        raise ValueError("Local discussion only. Nothing sent.")
     signature = json.dumps([baseline, sender, peers, prompt], ensure_ascii=False).encode()
     uid = hashlib.sha256(signature).hexdigest()[:24]
     if retry_uid is not None and (uid != retry_uid or not topic):
@@ -542,6 +549,11 @@ def main():
     action.add_argument("--show")
     action.add_argument("--recent", action="store_true")
     args = p.parse_args()
+    if not local_session():
+        if args.status:
+            print("unavailable")
+            return
+        p.error("Local discussion only. Nothing sent.")
     if args.retry_unavailable is not None and not (args.role == "00" and args.send and args.invite and args.topic):
         p.error("Recovery requires --role 00, --invite, --topic and --send.")
     box = location()
@@ -551,7 +563,6 @@ def main():
             print("unconfigured")
         else:
             if (args.role=="00" and args.sender in ("codex","claude")
-                    and not os.getenv("STUDIO_DISCUSSION_ACTIVE")
                     and not (box/"paused").exists() and not (box/"session-paused").exists()
                     and (Path.cwd()/"docs/peer_start.py").is_file()):
                 from peer_start import start
@@ -562,7 +573,7 @@ def main():
             print("paused" if (box / "paused").exists() else "configured")
         return
     if args.pause or args.resume:
-        if args.role != "00" or os.getenv("STUDIO_DISCUSSION_ACTIVE"):
+        if args.role != "00":
             p.error("Only the local 00 host can change discussion mode.")
         box.mkdir(parents=True, exist_ok=True)
         if args.pause:

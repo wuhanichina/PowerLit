@@ -16,6 +16,10 @@ class Resident(unittest.TestCase):
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root=Path(temp.name).resolve()
+        env=patch.object(os, "environ", dict(os.environ, HOME=temp.name, USERPROFILE=temp.name,
+                         LOCALAPPDATA=temp.name, CI="", GITHUB_ACTIONS="", STUDIO_DISCUSSION_ACTIVE=""))
+        env.start()
+        self.addCleanup(env.stop)
         self.db=r.db_open(self.root/"state")
         self.addCleanup(self.db.close)
 
@@ -189,6 +193,22 @@ class Resident(unittest.TestCase):
         with self.assertRaises(ValueError):r.post(self.db,p,"codex","m","password=never-send-test")
         self.assertFalse(list(r.jobs(self.db,"claude")))
 
+    def test_cloud_and_invited_sessions_stop_before_opening_state(self):
+        import sys
+        p=self.make("local")
+        for flag in ("CI","GITHUB_ACTIONS","STUDIO_DISCUSSION_ACTIVE"):
+            with self.subTest(flag=flag), patch.dict(os.environ,{flag:"1"}):
+                self.assertFalse(r.enabled(p["box"]))
+                with self.assertRaises(ValueError):
+                    r.register(self.db,self.root/"local",p["box"])
+                with self.assertRaises(ValueError):
+                    r.post(self.db,p,"codex","id","question")
+                for op in ("register","join","post","rebind","serve","listen","pending","answer","ack"):
+                    with patch.object(sys,"argv",["resident.py",op]), patch.object(sys,"stdout"), \
+                         patch.object(r,"db_open",side_effect=AssertionError("opened state")), \
+                         self.assertRaises(SystemExit):
+                        r.main()
+
     def test_non_windows_hook_stops_before_opening_state(self):
         import sys
         from types import SimpleNamespace
@@ -237,7 +257,7 @@ else:
 """
         result=subprocess.run([sys.executable,"-I","-B","-X","utf8=0","-c",code,
                                str(Path(r.__file__).parent),str(self.root/"state")],
-                              input=json.dumps(event,ensure_ascii=False).encode("utf8"),
+                              input=json.dumps(event,ensure_ascii=False).encode("utf8"),env=dict(os.environ),
                               capture_output=True)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(result.stdout.strip(),b"matched")
@@ -285,7 +305,8 @@ class NewProject(unittest.TestCase):
             (root/".gitignore").write_text("/.local/peers/\n")
             env=dict(os.environ,HOME=str(home),USERPROFILE=str(home),LOCALAPPDATA=str(home),
                      CODEX_THREAD_ID=str(uuid.uuid4()),GIT_CONFIG_COUNT="0")
-            env.pop("CI",None)
+            for flag in ("CI","GITHUB_ACTIONS","STUDIO_DISCUSSION_ACTIVE"):
+                env.pop(flag,None)
             subprocess.run(["git","init","-q","-b","main"],cwd=root,check=True,env=env)
             cmd=[sys.executable,"-B","docs/discuss.py","codex","--role","00","--status"]
             out=subprocess.run(cmd,cwd=root,env=env,capture_output=True,check=True)

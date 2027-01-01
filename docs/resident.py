@@ -15,6 +15,11 @@ STATE = Path(os.environ.get("LOCALAPPDATA", HOME / ".local/state")) / "SoftwareT
 CLIENTS = ("codex", "claude")
 
 
+def local_session():
+    # This entry point also runs standalone, without importing project scripts.
+    return not any(os.getenv(k) for k in ("CI", "GITHUB_ACTIONS", "STUDIO_DISCUSSION_ACTIVE"))
+
+
 def db_open(folder=STATE):
     folder.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(folder / "queue.sqlite", timeout=8)
@@ -61,6 +66,8 @@ def upgrade_copy(source, destination):
 
 
 def enabled(box):
+    if not local_session():
+        return False
     try:
         p = Path(box)
         if p.resolve() != p or any((p / n).exists() for n in ("paused", "session-paused")):
@@ -74,6 +81,8 @@ def enabled(box):
 
 
 def register(db, root, box):
+    if not local_session():
+        raise ValueError("Local relay only")
     root, box = Path(root).resolve(), Path(box).resolve()
     if box.parts[-2:] != (".local", "peers") or not (root / "docs/discuss.py").is_file():
         raise ValueError("Not a project mailbox")
@@ -450,7 +459,9 @@ def main():
     op,x=a.action,a.args
     if os.name!="nt" and op in ("serve","hook","listen","register","join","post","rebind"):
         sys.exit("The resident relay requires Windows")
-    if op=="rebind" and (a.sid or os.getenv("STUDIO_DISCUSSION_ACTIVE") or os.getenv("CI")):
+    if not local_session():
+        sys.exit("Local relay only")
+    if op=="rebind" and a.sid:
         sys.exit("Handoff requires the new local session itself")
     db=db_open()
     if op=="serve":
@@ -525,7 +536,7 @@ def main():
     if p[client]!=sid:
         raise ValueError("Not the registered session")
     if op=="close-unresolved":
-        if len(x)!=3 or os.getenv("CI") or os.getenv("STUDIO_DISCUSSION_ACTIVE"):
+        if len(x)!=3:
             raise ValueError("Expected MID PHASE GENERATION from local 00")
         close_unresolved(db,p,*x,sys.stdin.buffer.read().decode("utf8"),approved=a.owner_approved)
         print("closed without acknowledgment")

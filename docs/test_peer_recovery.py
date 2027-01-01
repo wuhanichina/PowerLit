@@ -16,6 +16,10 @@ class Recovery(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.box = Path(tmp.name).resolve()
+        env = patch.object(d.os, "environ", dict(d.os.environ, HOME=tmp.name, USERPROFILE=tmp.name,
+                           LOCALAPPDATA=tmp.name, CI="", GITHUB_ACTIONS="", STUDIO_DISCUSSION_ACTIVE=""))
+        env.start()
+        self.addCleanup(env.stop)
         self.calls = 0
 
     def run_once(self, retry=None, text="input", base="a"):

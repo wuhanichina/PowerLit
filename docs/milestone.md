@@ -48,7 +48,7 @@
 
 ## 工具与交接
 
-由角色按阶段运行 [milestone.py](milestone.py)。使用 Python 3.10+ 和 Git。`check` 和 `review` 省略 `--target` 时，依次使用本地 `main`、`origin/HEAD` 指向的远端跟踪分支、本地 `master`。都不可用时请显式指定 `--target`。以下为示例，换成项目本身的分支和测试命令。命令在仓库根目录执行。先核实本地目标引用与远端相同。未采用 Git 的项目用固定副本、版本清单和原有测试入口完成同样的检查。若基线或候选未包含检查脚本，可从独立工具目录运行，工作目录仍选被检项目。
+由角色按阶段运行 [milestone.py](milestone.py)。使用 Python 3.10+ 和 Git。`check` 和 `review` 省略 `--target` 时，依次使用本地 `main`、`origin/HEAD` 指向的远端跟踪分支、本地 `master`。都不可用时请显式指定 `--target`。以下为示例，换成项目本身的分支和测试命令。命令在仓库根目录执行。选用未重定向 Git 目录、对象库或索引的普通工作树环境。检查脚本发现这些环境变量会在操作仓库前停止。先核实本地目标引用与远端相同。未采用 Git 的项目用固定副本、版本清单和原有测试入口完成同样的检查。若基线或候选未包含检查脚本，可从独立工具目录运行，工作目录仍选被检项目。
 
 ~~~sh
 python -B docs/milestone.py check --target origin/main --candidate feature/reading -- uv run --locked --extra dev python -m pytest tests

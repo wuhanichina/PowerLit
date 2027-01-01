@@ -17,6 +17,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import milestone as m
 
 
+class GitContext(unittest.TestCase):
+    def test_reject_overrides_before_any_git_or_writes(self):
+        commands = (["check", "--", "test"], ["smoke", "--tree", "x", "--", "test"],
+                    ["review", "m", "--host", "codex", "--developers", "codex"],
+                    ["repair", "m", "--issue", "test"])
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(os, "environ", {key: tmp}), \
+                 patch.object(subprocess, "Popen", side_effect=AssertionError("started Git")), \
+                 patch.object(m, "git", side_effect=AssertionError("called Git")), \
+                 patch.object(m.discuss, "default_target", side_effect=AssertionError("looked up target")):
+                for args in commands:
+                    with patch.object(sys, "argv", ["milestone.py", *args]), \
+                         contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        m.main()
+                for action in (lambda: m.check("main", "HEAD", ["test"]),
+                               lambda: m.check("HEAD", "HEAD", ["test"], expected="x"),
+                               lambda: m.check_diff(Path(tmp), "HEAD"),
+                               lambda: m.review("m", "codex", ["codex"], "HEAD", "main", "q"),
+                               lambda: m.reserve_repair("m", "test", "HEAD", 2)):
+                    with self.assertRaisesRegex(ValueError, "Git directory overrides"):
+                        action()
+                self.assertFalse(list(Path(tmp).iterdir()))
+
+
 class Milestone(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

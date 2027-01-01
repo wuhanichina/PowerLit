@@ -73,9 +73,19 @@ def enabled(box):
         if p.resolve() != p or any((p / n).exists() for n in ("paused", "session-paused")):
             return False
         settings = p / "peer-settings.json"
-        if settings.resolve() != settings or not (p / "provider.py").is_file():
+        provider = p / "provider.py"
+        if (settings.resolve() != settings or not settings.is_file()
+                or provider.resolve() != provider or not provider.is_file()
+                or not provider.read_bytes().strip()):
             return False
-        return set(CLIENTS) <= set(json.loads(settings.read_text("utf-8-sig"))["peers"])
+        # Match the project's peer list without importing project code into the relay.
+        data = json.loads(settings.read_text("utf-8-sig"))
+        peers = data["peers"]
+        model = data.get("gemini_model")
+        return (type(peers) is list and len(peers) == len(set(peers))
+                and set(CLIENTS) <= set(peers) <= {*CLIENTS, "antigravity"}
+                and not set(data) - {"peers", "gemini_model"}
+                and ("antigravity" not in peers or isinstance(model, str) and bool(model.strip())))
     except (ValueError, KeyError, TypeError, OSError):
         return False
 
@@ -83,6 +93,8 @@ def enabled(box):
 def register(db, root, box):
     if not local_session():
         raise ValueError("Local relay only")
+    if not enabled(box):
+        raise ValueError("Inactive or invalid project mailbox")
     root, box = Path(root).resolve(), Path(box).resolve()
     if box.parts[-2:] != (".local", "peers") or not (root / "docs/discuss.py").is_file():
         raise ValueError("Not a project mailbox")

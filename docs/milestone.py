@@ -14,6 +14,7 @@ import discuss
 
 
 def git(*args, cwd=None):
+    discuss.check_git_context()
     return subprocess.check_output(["git", *args], cwd=cwd, encoding="utf8").strip()
 
 
@@ -31,6 +32,7 @@ def check_refs(target, candidate, before):
 
 
 def check_diff(repo, base):
+    discuss.check_git_context()
     result = subprocess.run(
         ["git", "-c", "core.quotepath=false", "diff", "--no-color", "--check", base, "HEAD"],
         cwd=repo, env=dict(os.environ, LC_ALL="C"), stdout=subprocess.PIPE,
@@ -126,6 +128,7 @@ def run_check(command, repo, timeout):
 
 def check(target, candidate, command, expected=None, timeout=900):
     """Use the actual merged tree, never the developer's uncommitted files."""
+    discuss.check_git_context()
     if not command:
         raise ValueError("PENDING: supply the agreed test or smoke command after --.")
     root = git("rev-parse", "--show-toplevel")
@@ -165,6 +168,7 @@ def check(target, candidate, command, expected=None, timeout=900):
 
 def reserve_repair(milestone, issue, candidate, limit):
     """Charge once before each repair, including interrupted attempts, across worktrees."""
+    discuss.check_git_context()
     if not issue.strip() or limit < 0:
         raise ValueError("Invalid issue or budget.")
     oid = commit(candidate)
@@ -263,6 +267,7 @@ def review_preflight(client, peer):
 
 def review(milestone, host, developers, candidate, target, material, retry_uid=None, *, prior=(), preferred=None):
     """One neutral, independent review per integration candidate, after 02's initial verdict."""
+    discuss.check_git_context()
     if os.getenv("STUDIO_DISCUSSION_ACTIVE") or os.getenv("CI") or os.getenv("GITHUB_ACTIONS"):
         raise ValueError("Only local 00 may request an independent review.")
     excluded = set(developers)
@@ -370,8 +375,10 @@ def main():
             cmd.add_argument("--issue", required=True)
             cmd.add_argument("--limit", type=int, default=2)
     args = parser.parse_args()
-    if any(os.getenv(k) for k in ("GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE")):
-        parser.error("Use a normal Git worktree without repository overrides.")
+    try:
+        discuss.check_git_context()
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.action in ("check", "review") and args.target is None:
         args.target = discuss.default_target()
     if args.action in ("check", "smoke"):

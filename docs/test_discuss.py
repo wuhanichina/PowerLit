@@ -29,6 +29,44 @@ class Discussion(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_relay_requires_explicit_pair_before_invoking_host(self):
+        from types import SimpleNamespace
+        box = Path.home() / "project/.local/peers"
+        box.mkdir(parents=True)
+        provider = box / "provider.py"
+        provider.write_text("raise AssertionError('not a real provider')", "utf8")
+        settings = box / "peer-settings.json"
+        host = d.shared_provider().with_name("resident.py")
+        host.parent.mkdir(parents=True)
+        host.write_text("raise AssertionError('not a real host')", "utf8")
+        with patch.object(peer_start, "os", SimpleNamespace(name="nt", getenv=os.getenv)), \
+             patch.object(d, "location", return_value=box), \
+             patch.object(subprocess, "run") as register, \
+             patch.object(subprocess, "check_output", return_value="paired") as join:
+            self.assertTrue(d.configured(provider, ["claude"]))
+            self.assertEqual(peer_start.start("codex"), "unconfigured")
+            for bad in ('{', '{"peers":"codex,claude"}', '{"peers":["claude"]}',
+                        '{"peers":{"codex":true,"claude":true}}', '{"peers":["codex","claude","codex"]}'):
+                settings.write_text(bad, "utf8")
+                self.assertFalse(d.configured(provider, ["codex"]))
+                self.assertEqual(peer_start.start("claude"), "unconfigured")
+            settings.write_text('{"peers":["codex","claude"]}', "utf8")
+            for name in (None, "", "antigravity"):
+                self.assertEqual(peer_start.start(name), "unavailable")
+            for marker in ("paused", "session-paused"):
+                (box / marker).touch()
+                self.assertEqual(peer_start.start("codex"), "paused")
+                (box / marker).unlink()
+            provider.write_bytes(b"")
+            self.assertEqual(peer_start.start("claude"), "unconfigured")
+            register.assert_not_called()
+            join.assert_not_called()
+            provider.write_text("# local adapter", "utf8")
+            (box / "live").mkdir()
+            self.assertEqual(peer_start.start("codex"), "paired")
+            self.assertEqual(register.call_args.args[0][-3], "register")
+            self.assertEqual(join.call_args.args[0][-2:], ["join", "codex"])
+
     def test_local_only(self):
         home = Path.home()
         box = home / "project/.local/peers"

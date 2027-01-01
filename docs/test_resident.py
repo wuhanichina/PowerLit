@@ -29,11 +29,47 @@ class Resident(unittest.TestCase):
         (root/"docs/discuss.py").touch()
         box=root/".local/peers"
         box.mkdir(parents=True)
-        (box/"provider.py").touch()
+        (box/"provider.py").write_text("# offline adapter", "utf8")
         (box/"peer-settings.json").write_text('{"peers":["codex","claude"]}')
         r.register(self.db,root,box)
         for c in r.CLIENTS:r.bind(self.db,str(box),c,str(uuid.uuid4()))
         return r.project(self.db,root)
+
+    def test_ineligible_project_never_registers_or_starts_host(self):
+        import sys
+        root=self.root/"unbound"
+        (root/"docs").mkdir(parents=True)
+        (root/"docs/discuss.py").touch()
+        box=root/".local/peers"
+        box.mkdir(parents=True)
+        provider=box/"provider.py"
+        provider.write_text("# offline adapter", "utf8")
+        settings=box/"peer-settings.json"
+
+        def rejected():
+            self.assertFalse(r.enabled(box))
+            with self.assertRaises(ValueError):
+                r.register(self.db,root,box)
+            if os.name=="nt":
+                with patch.object(sys,"argv",["resident.py","register",str(root),str(box)]), \
+                     patch.object(sys,"stdout"), patch.object(r,"db_open",return_value=self.db), \
+                     patch.object(r,"ensure_host",side_effect=AssertionError("host started")), \
+                     self.assertRaises(ValueError):
+                    r.main()
+            self.assertEqual(self.db.execute("SELECT count(*) FROM projects").fetchone()[0],0)
+
+        rejected()
+        for raw in ('{', '{"peers":["codex"]}', '{"peers":{"codex":1,"claude":1}}',
+                    '{"peers":["codex","claude","unknown"]}', '{"peers":["codex","claude","codex"]}'):
+            settings.write_text(raw,"utf8")
+            rejected()
+        settings.write_text('{"peers":["codex","claude"]}',"utf8")
+        for name in ("paused","session-paused"):
+            (box/name).touch()
+            rejected()
+            (box/name).unlink()
+        provider.write_bytes(b"")
+        rejected()
 
     def test_ten(self):
         ps=[self.make(i) for i in range(10)]

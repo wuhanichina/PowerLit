@@ -61,9 +61,15 @@ def default_target():
     raise ValueError("找不到本地 main、有效的 origin/HEAD 或本地 master，请先确认默认分支。未发送。")
 
 
-def location():
-    if any(os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")):
+def check_git_context():
+    blocked = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+               "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH")
+    if any(key in os.environ for key in blocked):
         raise ValueError("Run from a normal worktree without Git directory overrides.")
+
+
+def location():
+    check_git_context()
     common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
     if common.name != ".git" or git("rev-parse", "--is-bare-repository") != "false":
         raise ValueError("A local working tree is required.")
@@ -107,19 +113,27 @@ def prepare(box, role):
 
 
 def configured(client, requested=()):
-    if not client.is_file() or client.resolve() != client:
-        return False
-    with client.open("rb") as stream:
-        if stream.readline().strip() != b"# software-template-lite shared provider v1":
-            return True
     try:
+        if not client.is_file() or client.resolve() != client:
+            return False
+        code = client.read_bytes()
+        if not code.strip():
+            return False
+        shared_entry = code.partition(b"\n")[0].strip() == b"# software-template-lite shared provider v1"
+        # Older standalone adapters may predate project settings. If present,
+        # the explicit peer list takes precedence even for those adapters.
+        if not shared_entry and not os.path.lexists(client.parent / "peer-settings.json"):
+            return True
         enabled = project_peers(client.parent)
+        if not set(requested).issubset(enabled):
+            return False
+        if not shared_entry:
+            return True
+        shared = shared_provider()
+        return bool(shared.is_absolute() and shared.is_file() and shared.resolve() == shared
+                    and shared != client and shared.read_bytes().strip())
     except (ValueError, OSError):
         return False
-    if not set(requested).issubset(enabled):
-        return False
-    shared = shared_provider()
-    return shared.is_absolute() and shared.is_file() and shared.resolve() == shared and shared != client
 
 
 # Prose needs a plausible value. Explicit assignments remain sensitive even
